@@ -1,0 +1,171 @@
+package com.distsys.replicatedlog.harness;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.distsys.replicatedlog.common.Message;
+import com.distsys.replicatedlog.common.ReplicationException;
+import com.distsys.replicatedlog.harness.MockedTransport.Delivery;
+import com.distsys.replicatedlog.secondary.SecondaryNode;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * MockedTransport alone, checked against the Transport contract with plain SecondaryNodes and no master
+ */
+public class MockedTransportTest {
+
+    private static final Message M1 = new Message(1, "m1", 1L);
+    private static final Message M2 = new Message(2, "m2", 2L);
+
+    private final MockedTransport transport = new MockedTransport();
+
+    @AfterEach
+    void tearDown() {
+        transport.close();
+    }
+
+    @Test
+    void deliversToRegisteredNode() throws Exception {
+        SecondaryNode secondary = register("secondary1");
+
+        transport.send("master", "secondary1", M1).get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(M1), secondary.listMsgs());
+    }
+
+    @Test
+    void unknownTargetReturnsFailedFutureInsteadOfThrowing() {
+        CompletableFuture<Void> future = assertDoesNotThrow(() -> transport.send("master", "secondary9", M1));
+
+        assertTrue(future.isCompletedExceptionally());
+        assertFailsWithReplicationException(future);
+    }
+
+    @Test
+    void deliversOnATransportThreadNotTheCallers() throws Exception {
+        AtomicReference<Thread> deliveryThread = new AtomicReference<>();
+        transport.register(new SecondaryNode("secondary1", 0) {
+            @Override
+            public void receiveMessage(Message message) {
+                deliveryThread.set(Thread.currentThread());
+                super.receiveMessage(message);
+            }
+        });
+
+        transport.send("master", "secondary1", M1).get(5, TimeUnit.SECONDS);
+
+        assertNotSame(Thread.currentThread(), deliveryThread.get());
+    }
+
+    /** Transport rule 1, plus the point of a link delay: the target lacks the message during the window */
+    @Test
+    void linkDelayHoldsMessageBeforeDelivery() throws Exception {
+        long delayMs = 500;
+        SecondaryNode secondary = register("secondary1");
+        transport.setDelay("master", "secondary1", delayMs);
+
+        long start = System.nanoTime();
+        CompletableFuture<Void> future = transport.send("master", "secondary1", M1);
+        long sendReturnedMs = elapsedMs(start);
+
+        Thread.sleep(100);
+        assertTrue(secondary.listMsgs().isEmpty(), "message must not be visible during the link delay");
+
+        future.get(5, TimeUnit.SECONDS);
+        assertTrue(sendReturnedMs < delayMs / 2, "send() should return immediately, took " + sendReturnedMs + "ms");
+        assertTrue(elapsedMs(start) >= delayMs, "delivery should wait for the link delay");
+        assertEquals(List.of(M1), secondary.listMsgs());
+    }
+
+    @Test
+    void delayAppliesOnlyToItsOwnLink() throws Exception {
+        SecondaryNode fast = register("secondary1");
+        SecondaryNode slow = register("secondary2");
+        transport.setDelay("master", "secondary2", 500);
+
+        CompletableFuture<Void> toFast = transport.send("master", "secondary1", M1);
+        CompletableFuture<Void> toSlow = transport.send("master", "secondary2", M1);
+        toFast.get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(M1), fast.listMsgs());
+        assertTrue(slow.listMsgs().isEmpty(), "secondary2 should still be behind its link delay");
+
+        toSlow.get(5, TimeUnit.SECONDS);
+        assertEquals(List.of(M1), slow.listMsgs());
+    }
+
+    @Test
+    void recordsDeliveriesInArrivalOrder() throws Exception {
+        register("secondary1");
+        register("secondary2");
+        transport.setDelay("master", "secondary2", 300);
+
+        CompletableFuture<Void> first = transport.send("master", "secondary2", M1);
+        CompletableFuture<Void> second = transport.send("master", "secondary1", M2);
+        CompletableFuture.allOf(first, second).get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(new Delivery("master", "secondary1", 2), new Delivery("master", "secondary2", 1)),
+                transport.deliveries());
+    }
+
+    @Test
+    void receiveFailureBecomesReplicationException() {
+        transport.register(new SecondaryNode("secondary1", 0) {
+            @Override
+            public void receiveMessage(Message message) {
+                throw new IllegalStateException("simulated node failure");
+            }
+        });
+
+        assertFailsWithReplicationException(transport.send("master", "secondary1", M1));
+    }
+
+    @Test
+    void rejectsDuplicateRegistration() {
+        register("secondary1");
+
+        assertThrows(IllegalArgumentException.class, () -> register("secondary1"));
+    }
+
+    @Test
+    void rejectsNegativeDelay() {
+        assertThrows(IllegalArgumentException.class, () -> transport.setDelay("master", "secondary1", -1));
+    }
+
+    @Test
+    void sendAfterCloseReturnsFailedFuture() {
+        register("secondary1");
+        transport.close();
+
+        CompletableFuture<Void> future = assertDoesNotThrow(() -> transport.send("master", "secondary1", M1));
+
+        assertFailsWithReplicationException(future);
+    }
+
+    private SecondaryNode register(String nodeId) {
+        SecondaryNode node = new SecondaryNode(nodeId, 0);
+        transport.register(node);
+        return node;
+    }
+
+    private static long elapsedMs(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000;
+    }
+
+    private static void assertFailsWithReplicationException(CompletableFuture<Void> future) {
+        ExecutionException e = assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
+        assertInstanceOf(ReplicationException.class, e.getCause());
+    }
+}
