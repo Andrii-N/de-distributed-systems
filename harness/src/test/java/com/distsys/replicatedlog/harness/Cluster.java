@@ -17,12 +17,23 @@ final class Cluster implements AutoCloseable {
 
     static final String MASTER_ID = "master";
 
-    private final MockedTransport transport = new MockedTransport();
+    private final MockedTransport transport;
     /* LinkedHashMap keeps the given order, so dispatch order and logs are the same every run */
     private final Map<String, SecondaryNode> secondaries = new LinkedHashMap<>();
     private final MasterNode master;
 
+    /** Jitter seed picked by the transport; read it with transport().seed() */
     Cluster(String... secondaryIds) {
+        this(new MockedTransport(), secondaryIds);
+    }
+
+    /** Fixed jitter seed, to replay the delays of a failing run */
+    Cluster(long seed, String... secondaryIds) {
+        this(new MockedTransport(seed), secondaryIds);
+    }
+
+    private Cluster(MockedTransport transport, String... secondaryIds) {
+        this.transport = transport;
         if (secondaryIds.length == 0) {
             throw new IllegalArgumentException("Cluster needs at least one secondary");
         }
