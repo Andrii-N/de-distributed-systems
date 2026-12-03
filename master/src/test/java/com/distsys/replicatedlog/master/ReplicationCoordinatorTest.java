@@ -1,6 +1,7 @@
 package com.distsys.replicatedlog.master;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.List;
 import java.util.Map;
@@ -23,7 +24,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Coordinator logic only: transports are lambdas, so there is no HTTP and no ports.
  * HTTP behaviour is covered by {@link HttpTransportTest}.
  * Secondaries are named by behaviour: "fast" acks at once, "slow*" acks after SLOW_MS, "failing" fails at once.
+ * The class-wide timeout turns a "waits forever" bug (e.g. wrong ack counting) into a failure instead of a hung build.
+ * SEPARATE_THREAD because the default mode only interrupts the test thread, and CompletableFuture.join() ignores interrupts.
  */
+@Timeout(value = 5, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public class ReplicationCoordinatorTest {
 
     private static final Message MESSAGE = new Message(1, "hello", 123L);
