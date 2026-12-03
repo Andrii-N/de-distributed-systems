@@ -11,8 +11,8 @@ import com.distsys.replicatedlog.common.Message;
 
 /**
  * The master's authoritative log, no HTTP; used by the HTTP adapter and the test harness.
- * {@link #appendMsg} assigns the id, appends locally and blocks until the message has been
- * replicated to every secondary; {@link #listMsgs} returns the log in id order.
+ * {@link #appendMsg(String, int)} assigns the id, appends locally and blocks until the write concern is met;
+ * {@link #listMsgs} returns the log in id order.
  */
 public final class MasterNode {
 
@@ -33,23 +33,43 @@ public final class MasterNode {
     }
 
     /**
-     * Only "assign id + timestamp + append" is atomic, so the master's log stays in id order with no gaps.
-     * Replication runs outside the lock: concurrent writes wait only for their own acks, not for each other's.
-     * The message is appended before replication, so it stays in the master's log even when replication fails.
+     * Write concern 1 (master only): see {@link #appendMsg(String, int)}. A missing w means 1 (design doc, section 7a).
      */
     public Message appendMsg(String text) {
+        return appendMsg(text, 1);
+    }
+
+    /**
+     * Appends the message and returns once the master plus {@code w - 1} secondaries hold it.
+     * Every secondary still receives it; those not waited for finish in the background.
+     * "w" must be in [1, {@link #maxWriteConcern()}], checked before an id is assigned, so a rejected write never leaves a gap in the ids (secondaries would wait forever for it).
+     * Only "assign id + timestamp + append" is atomic, so the master's log stays in id order with no gaps.
+     * Replication runs outside the lock: concurrent writes wait only for their own acks.
+     * The message is appended before replication, so it stays in the master's log even when replication fails; nothing is rolled back (design doc, section 7d).
+     */
+    public Message appendMsg(String text, int w) {
+        if (w < 1 || w > maxWriteConcern()) {
+            throw new IllegalArgumentException("Write concern w must be between 1 and " + maxWriteConcern() + ", got: " + w);
+        }
+
         Message message;
         synchronized (appendLock) {
             message = new Message(nextId++, text, System.currentTimeMillis());
             messages.append(message);
         }
 
-        log.info("Appended message id={} to master log, replicating to secondaries", message.getId());
-        /* Every secondary, as before; write concern (appendMsg(text, w)) comes in Milestone 5.4 */
-        coordinator.replicate(message, coordinator.secondaryCount()); // outside the lock
-    
+        log.info("Appended message id={} to master log (w={}), replicating to secondaries", message.getId(), w);
+        /* Outside the lock; the master's own copy is the first of the w */
+        coordinator.replicate(message, w - 1);
 
         return message;
+    }
+
+    /**
+     * Highest valid write concern: the master plus every secondary (n + 1)
+     */
+    public int maxWriteConcern() {
+        return coordinator.secondaryCount() + 1;
     }
 
     /**
