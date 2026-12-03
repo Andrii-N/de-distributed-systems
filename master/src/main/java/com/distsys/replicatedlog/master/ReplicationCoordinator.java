@@ -33,7 +33,17 @@ public final class ReplicationCoordinator {
         }
     }
 
-    public void replicateToAll(Message message) {
+    public int secondaryCount() {
+        return secondaryIds.size();
+    }
+
+    /**
+     * Sends the message to every secondary and returns once {@code requiredAcks} of them have acked
+     * (write concern w = requiredAcks + 1, the master's own copy being the first).
+     * TODO Milestone 5.3: still waits for all secondaries and ignores requiredAcks; ReplicationCoordinatorTest
+     * has the k-of-n tests that are red until then.
+     */
+    public void replicate(Message message, int requiredAcks) {
 
         long start = System.nanoTime();
 

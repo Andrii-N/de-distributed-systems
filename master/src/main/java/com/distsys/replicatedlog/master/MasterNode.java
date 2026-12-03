@@ -45,7 +45,8 @@ public final class MasterNode {
         }
 
         log.info("Appended message id={} to master log, replicating to secondaries", message.getId());
-        coordinator.replicateToAll(message); // outside the lock
+        /* Every secondary, as before; write concern (appendMsg(text, w)) comes in Milestone 5.4 */
+        coordinator.replicate(message, coordinator.secondaryCount()); // outside the lock
     
 
         return message;
