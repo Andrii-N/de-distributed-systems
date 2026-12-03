@@ -95,9 +95,41 @@ Why this breaks the replicated log:
 1. **Master and secondaries disagree.** Secondaries order by id (Milestone 6), so they list `#5, #6` while the master lists `#6, #5`. That violates total order, and the *master* is the node that is wrong.
 2. **The master can show a gap.** Between B's append and A's append, `GET /messages` on the master returns `#6` while `#5` doesn't exist yet. Secondaries are designed never to do this.
 
-The fix (Milestone 4): make **"assign id + append to the master log"** a single critical section, so no other thread can append between the two steps. Inside that lock, a plain `long` counter would be enough; the `AtomicLong` stays only for convenience. Replication and waiting for acks stay **outside** the lock. Otherwise you are back to the Iteration 1 problem where a slow `w = 3` write blocks a `w = 1` write.
+The fix (Milestone 4): make **"assign id + append to the master log"** a single critical section, so no other thread can append between the two steps. Replication and waiting for acks stay **outside** the lock. Otherwise you are back to the Iteration 1 problem where a slow `w = 3` write blocks a `w = 1` write.
 
 Iteration 1 never showed this bug, because the whole `appendAndReplicate` method was `synchronized`. The lock was too large, but it happened to cover both steps.
+
+### Done in Milestone 4
+
+**What is locked.** `MasterNode.appendMsg` holds a private `appendLock` object only while it assigns the id, takes the timestamp and appends to the master's log. Logging and `replicateToAll` run after the lock is released.
+
+- **A private lock object, not `this`:** no outside code can synchronize on it and join the locking by accident.
+- **`synchronized`, not `ReentrantLock`:** nothing here needs `tryLock`, timeouts or fairness.
+- **`nextId` is now a plain `long`, not an `AtomicLong`:** it is only read and written while holding the lock, so the lock already makes "increment + append" atomic.
+- **Reads don't take the lock:** `listMsgs()` relies on `MessageStore.snapshot()`, which locks the store itself.
+
+**Measured in the harness** (`ConcurrentWritesTest`, link delay on `master → secondary2`):
+
+| Scenario | Before (whole method `synchronized`) | After (lock around id + append only) |
+|---|---|---|
+| 10 concurrent writes, 300 ms link delay | 3156 ms, about 10 × D: fully serialized | 443–629 ms over 10 runs, about 1.5–2 × D |
+| Second write started while the first one is replicating, 1 s link delay | the second write waited for the first write's replication | both finished in 1010–1028 ms, about 1 × D |
+
+**Measured in Docker** (the Milestone 0 experiment: POST A, then POST B about 200 ms later; `secondary2` delay D = 5 s):
+
+| | Before | After |
+|---|---|---|
+| POST B duration | about 2 × D − g | _fill in from your 4.7 run_ |
+
+**The price: secondaries lose the order.** With replication outside the lock, concurrent writes are sent to each secondary at the same time, and nothing orders them on arrival. `TotalOrderTest` (20 concurrent writes, 0–200 ms jitter on both links, seed `551600401753100`) showed the master still in order, while both secondaries listed messages in arrival order:
+
+```
+master     = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+secondary1 = [11, 14, 16, 17, 20, 8, 12, 5, 6, 1, 18, 19, 4, 2, 13, 9, 3, 7, 15, 10]
+secondary2 = [16, 12, 10, 11, 7, 8, 14, 19, 6, 4, 1, 5, 15, 9, 13, 2, 20, 18, 17, 3]
+```
+
+The test is `@Disabled` until Milestone 6, when secondaries order messages by id (a hold-back buffer). Removing `@Disabled` is how Milestone 6 is verified.
 
 ## 5. Node identity: logical names
 
