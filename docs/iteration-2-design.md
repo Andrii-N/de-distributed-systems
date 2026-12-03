@@ -149,8 +149,47 @@ Rules:
 
 Why names instead of URLs: they read better in logs, they match the Docker service names, and the harness (Milestone 3) has no URLs at all, only node objects registered under names.
 
-## 6. Open question: a failed replication leaves the message on the master
+## 6. A failed replication leaves the message on the master
 
 `MasterNode.appendMsg` appends the message to the master's log **before** replicating it. If replication then fails, the client gets `502`, but the message stays in the master's log, and on any secondaries that did ack. A client that retries creates a duplicate with a new id. This has been true since Iteration 1 and is documented by `MasterNodeTest.failedReplicationThrowsButKeepsMessageInMasterLog`.
 
-Decide in Milestone 5, when failures become partial (`w` acks reached or not): is a `502` "the write did not happen" or "the write may have happened"? Real systems usually say the latter and make retries safe with deduplication.
+The question was whether a `502` means "the write did not happen" or "the write may have happened". **Resolved in Milestone 5: it means "may have happened", with no rollback.** See section 7, decision (d).
+
+## 7. Write concern semantics (Milestone 5)
+
+`appendMsg(text, w)` returns once the master **plus `w − 1` secondaries** hold the message. The master's own append counts as the first copy, so the coordinator waits for `w − 1` secondary acks. `w` only changes **how many acks the write waits for**: every write is always dispatched to **all** secondaries, and the ones not waited for finish in the background.
+
+### (a) A missing `w` means `w = 1`
+
+`appendMsg(text)` without a write concern is `appendMsg(text, 1)`: master only, with replication in the background. This is the same rule as for the HTTP request in section 1, for the same reasons (the spec's harness calls `appendMsg("m1")`, and it avoids the Milestone 7 deadlock).
+
+Consequence: every existing caller of `appendMsg(text)` silently changes meaning. Each caller therefore states its `w` explicitly wherever its meaning depends on waiting for replicas. That applies to tests too: a test must never rely on a default it doesn't mention.
+
+### (b) The HTTP master keeps waiting for all secondaries until Milestone 9
+
+Until Milestone 9 parses `w` from the request body, `MasterApplication` calls `appendMsg(text, n + 1)` explicitly, where `n` is the number of secondaries. Docker therefore behaves exactly as in Iteration 1: a POST returns only after every secondary has acked. The visible HTTP change (`w` in the request, the `w = 1` default for clients) happens in one place, in Milestone 9.
+
+### (c) Failure is detected early
+
+The coordinator counts failures as well as acks. With `n` secondaries and `k = w − 1` required acks, at most `n − k` sends may fail. As soon as more than `n − k` have failed, the required acks are impossible, and the write fails at once with `ReplicationException` (HTTP `502` from Milestone 9). It doesn't wait for the remaining sends.
+
+Examples with `n = 2`:
+
+| `w` | Acks needed | Fails when | One secondary down |
+|---|---|---|---|
+| 1 | 0 | never: nothing to wait for | succeeds |
+| 2 | 1 | both secondaries have failed | succeeds via the other one |
+| 3 | 2 | any secondary has failed | fails immediately |
+
+A secondary that is **slow but alive** is still waited for. Today the only limit is `HttpTransport`'s request timeout (60 s). Timeouts, retries and failure detection (heartbeats) are Iteration 3 work.
+
+### (d) No rollback: a failed write "may have happened"
+
+When a write fails, nothing is undone. The message stays in the master's log, and on every secondary that acked before the failure was detected; sends still in flight continue in the background and may succeed later. A `502` therefore means **"the write may or may not have happened"**, not "the write did not happen".
+
+Why no rollback:
+- **Rollback is itself a distributed operation:** "delete message N" must reach every node that has it, and can fail or arrive out of order like any other message. It needs its own protocol (for example two-phase commit), which is far beyond this iteration.
+- **A lost-and-reused id would break ordering:** if the master removed message N, it would either leave a gap that secondaries wait for forever (Milestone 6), or reuse N for a different message, so nodes would disagree about what N is.
+- **Real systems make the same choice:** with a failed write concern, MongoDB and similar stores report the error but keep the write on the nodes that have it.
+
+Consequence for clients: retrying after a `502` can create a **duplicate** (the same text under a new id). Making retries safe needs client-supplied idempotency keys or deduplication on the master. That is out of scope here, but a likely follow-up question.
