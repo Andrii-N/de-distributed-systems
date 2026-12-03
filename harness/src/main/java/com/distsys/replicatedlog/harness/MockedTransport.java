@@ -3,6 +3,7 @@ package com.distsys.replicatedlog.harness;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -25,6 +26,8 @@ import com.distsys.replicatedlog.secondary.SecondaryNode;
  * Follows the {@link Transport#send} contract, so the coordinator can't tell it from HttpTransport.
  * Every delivery runs on a transport thread, never on the caller's
  * A link delay ({@link #setDelay}) holds the message before  delivery, so the target really lacks it during the window. That differs from the node's own delay, which sleeps after storing.
+ * A delay range (jitter) gives each message on a link its own random delay, so concurrent sends can arrive out of order.
+ * Delays come from a seeded Random: pass a seed to replay the same delays, and print {@link #seed()} when a test fails.
  * {@link #deliveries()} records the order messages actually reached the nodes.
  */
 public final class MockedTransport implements Transport, AutoCloseable {
@@ -36,12 +39,32 @@ public final class MockedTransport implements Transport, AutoCloseable {
 
     private record Link(String from, String to) { }
 
+    /** Delay picked per message, uniformly in [minMs, maxMs]; min == max is a fixed delay */
+    private record DelayRange(long minMs, long maxMs) { }
+
     private final Map<String, SecondaryNode> nodes = new ConcurrentHashMap<>();
-    private final Map<Link, Long> linkDelaysMs = new ConcurrentHashMap<>();
+    private final Map<Link, DelayRange> linkDelays = new ConcurrentHashMap<>();
+    /* Seeded: the same seed replays the same delays. Thread-safe; contention is fine in tests */
+    private final long seed;
+    private final Random random;
     private final List<Delivery> deliveries = new CopyOnWriteArrayList<>();
     /* Named virtual threads, so harness logs show which lines are deliveries */
     private final ExecutorService executor =
             Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("mocked-transport-", 0).factory());
+
+    /** Random seed for jitter; read it with {@link #seed()} to replay a failing run */
+    public MockedTransport() {
+        this(System.nanoTime());
+    }
+
+    public MockedTransport(long seed) {
+        this.seed = seed;
+        this.random = new Random(seed);
+    }
+
+    public long seed() {
+        return seed;
+    }
 
     /**
      * Makes the node reachable under its node id; ids must be unique
@@ -54,18 +77,26 @@ public final class MockedTransport implements Transport, AutoCloseable {
     }
 
     /**
-     * Delay applied to every later send on the link from -> to; 0 removes it
+     * Fixed delay applied to every later send on the link from -> to; 0 removes it
      */
     public void setDelay(String from, String to, long delayMs) {
-        if (delayMs < 0) {
-            throw new IllegalArgumentException("Delay must be non-negative, got: " + delayMs);
+        setDelay(from, to, delayMs, delayMs);
+    }
+
+    /**
+     * Jitter: every later send on the link from -> to waits its own random delay in [minMs, maxMs].
+     * Concurrent sends on the same link can therefore arrive out of order. min == max == 0 removes the delay.
+     */
+    public void setDelay(String from, String to, long minMs, long maxMs) {
+        if (minMs < 0 || maxMs < minMs) {
+            throw new IllegalArgumentException("Delay range must satisfy 0 <= min <= max, got: [" + minMs + ", " + maxMs + "]");
         }
         Link link = new Link(Objects.requireNonNull(from, "from"), Objects.requireNonNull(to, "to"));
-        if (delayMs == 0) {
-            linkDelaysMs.remove(link);
+        if (maxMs == 0) {
+            linkDelays.remove(link);
         }
         else {
-            linkDelaysMs.put(link, delayMs);
+            linkDelays.put(link, new DelayRange(minMs, maxMs));
         }
     }
 
@@ -84,7 +115,7 @@ public final class MockedTransport implements Transport, AutoCloseable {
                     new ReplicationException("Unknown target node '" + to + "' for message id=" + message.getId() + " from " + from));
         }
 
-        long delayMs = linkDelaysMs.getOrDefault(new Link(from, to), 0L);
+        long delayMs = pickDelay(linkDelays.get(new Link(from, to)));
         /* Pass our own executor: the one-argument delayedExecutor would run on the shared common pool */
         Executor deliveryExecutor = delayMs > 0
                 ? CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS, executor)
@@ -96,6 +127,16 @@ public final class MockedTransport implements Transport, AutoCloseable {
             /* Only after close(); the contract says send never throws */
             return CompletableFuture.failedFuture(new ReplicationException("Transport is closed", e));
         }
+    }
+
+    private long pickDelay(DelayRange range) {
+        if (range == null) {
+            return 0;
+        }
+        if (range.minMs() == range.maxMs()) {
+            return range.minMs();
+        }
+        return range.minMs() + random.nextLong(range.maxMs() - range.minMs() + 1);
     }
 
     private void deliver(String from, SecondaryNode node, Message message, long delayMs) {

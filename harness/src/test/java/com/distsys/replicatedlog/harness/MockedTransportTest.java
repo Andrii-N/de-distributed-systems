@@ -3,11 +3,14 @@ package com.distsys.replicatedlog.harness;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.LongStream;
 
 import com.distsys.replicatedlog.common.Message;
 import com.distsys.replicatedlog.common.ReplicationException;
@@ -17,6 +20,7 @@ import com.distsys.replicatedlog.secondary.SecondaryNode;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -142,6 +146,63 @@ public class MockedTransportTest {
     @Test
     void rejectsNegativeDelay() {
         assertThrows(IllegalArgumentException.class, () -> transport.setDelay("master", "secondary1", -1));
+    }
+
+    @Test
+    void rejectsInvalidDelayRange() {
+        assertThrows(IllegalArgumentException.class, () -> transport.setDelay("master", "secondary1", -1, 100));
+        assertThrows(IllegalArgumentException.class, () -> transport.setDelay("master", "secondary1", 300, 100));
+    }
+
+    @Test
+    void jitterDelaysStayWithinTheRange() {
+        long minMs = 100;
+        long maxMs = 300;
+        register("secondary1");
+        transport.setDelay("master", "secondary1", minMs, maxMs);
+
+        long start = System.nanoTime();
+        List<Long> completedAfterMs = new CopyOnWriteArrayList<>();
+        List<CompletableFuture<Void>> sends = new ArrayList<>();
+        for (int id = 1; id <= 20; id++) {
+            sends.add(transport.send("master", "secondary1", new Message(id, "m" + id, id))
+                    .thenRun(() -> completedAfterMs.add(elapsedMs(start))));
+        }
+        CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).join();
+
+        long earliest = completedAfterMs.stream().min(Long::compare).orElseThrow();
+        long latest = completedAfterMs.stream().max(Long::compare).orElseThrow();
+        assertTrue(earliest >= minMs, "no delivery may beat the minimum delay, earliest " + earliest + "ms; seed=" + transport.seed());
+        /* Upper bound has a margin for scheduling; the range itself caps the delay at maxMs */
+        assertTrue(latest <= maxMs + 200, "deliveries should end near the maximum delay, latest " + latest + "ms; seed=" + transport.seed());
+        /* 20 uniform picks in a 200ms range essentially never land within 50ms of each other */
+        assertTrue(latest - earliest >= 50, "delays should vary per message, spread " + (latest - earliest) + "ms; seed=" + transport.seed());
+    }
+
+    @Test
+    void jitterLetsMessagesOnOneLinkArriveOutOfOrder() {
+        int count = 30;
+        register("secondary1");
+        transport.setDelay("master", "secondary1", 0, 200);
+
+        List<CompletableFuture<Void>> sends = new ArrayList<>();
+        for (int id = 1; id <= count; id++) {
+            sends.add(transport.send("master", "secondary1", new Message(id, "m" + id, id)));
+        }
+        CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).join();
+
+        List<Long> sentOrder = LongStream.rangeClosed(1, count).boxed().toList();
+        List<Long> arrivalOrder = transport.deliveries().stream().map(Delivery::messageId).toList();
+        /* 30 random delays arriving exactly in send order is vanishingly unlikely, so this is not flaky in practice */
+        assertNotEquals(sentOrder, arrivalOrder, "jitter should reorder deliveries; seed=" + transport.seed());
+        assertEquals(sentOrder, arrivalOrder.stream().sorted().toList(), "every message must still arrive exactly once");
+    }
+
+    @Test
+    void seedIsReportedForReplay() {
+        try (MockedTransport seeded = new MockedTransport(42)) {
+            assertEquals(42, seeded.seed());
+        }
     }
 
     @Test
