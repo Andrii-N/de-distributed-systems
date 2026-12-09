@@ -86,7 +86,8 @@ public class ConcurrentWritesTest {
     }
 
     private Future<Message> appendInBackground(String text) {
-        Future<Message> append = background.submit(() -> cluster.master().appendMsg(text));
+        /* w = 3: each write waits for the delayed secondary, so the tests show writes don't wait for each other */
+        Future<Message> append = background.submit(() -> cluster.master().appendMsg(text, 3));
         pendingAppends.add(append);
         return append;
     }

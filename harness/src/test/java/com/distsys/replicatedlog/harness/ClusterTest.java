@@ -71,7 +71,8 @@ public class ClusterTest {
         cluster.transport().setDelay(Cluster.MASTER_ID, "secondary2", LINK_DELAY_MS);
 
         long start = System.nanoTime();
-        pendingAppend = background.submit(() -> cluster.master().appendMsg("m1"));
+        /* w = 3: the write must wait for the lagging secondary, which is what this test observes */
+        pendingAppend = background.submit(() -> cluster.master().appendMsg("m1", 3));
 
         /* The master appends before replicating; secondary1 has no link delay */
         awaitUntil(() -> cluster.master().listMsgs().size() == 1, CONVERGE, () -> "master never appended m1; " + state());
@@ -82,8 +83,8 @@ public class ClusterTest {
         assertTrue(elapsedMs(start) < LINK_DELAY_MS,
                 "machine too slow: the link delay was over before the check, so the window can't be observed; " + state());
         assertTrue(cluster.secondary("secondary2").listMsgs().isEmpty(), "secondary2 should still lag; " + state());
-        /* Iteration 1 blocking: the write waits for the slowest replica. Milestone 5 (w=1) flips this on purpose */
-        assertFalse(pendingAppend.isDone(), "appendMsg should still be waiting for secondary2; " + state());
+        /* w = 3 waits for the slowest replica; WriteConcernTest covers w = 1 and w = 2 returning earlier */
+        assertFalse(pendingAppend.isDone(), "appendMsg(w=3) should still be waiting for secondary2; " + state());
 
         /* Eventual consistency */
         awaitUntil(() -> cluster.secondary("secondary2").listMsgs().equals(cluster.master().listMsgs()),
