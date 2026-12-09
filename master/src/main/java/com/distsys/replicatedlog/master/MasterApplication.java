@@ -89,7 +89,8 @@ public final class MasterApplication {
         
         Message message;
         try {
-            message = masterNode.appendMsg(bodyText);
+            /* Waits for every secondary, as in Iteration 1, until Milestone 9 reads w from the request (design doc, section 7b) */
+            message = masterNode.appendMsg(bodyText, masterNode.maxWriteConcern());
         }
         catch (ReplicationException e) {
             log.error("Replication failed for POST /messages", e);
