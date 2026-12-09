@@ -193,3 +193,30 @@ Why no rollback:
 - **Real systems make the same choice:** with a failed write concern, MongoDB and similar stores report the error but keep the write on the nodes that have it.
 
 Consequence for clients: retrying after a `502` can create a **duplicate** (the same text under a new id). Making retries safe needs client-supplied idempotency keys or deduplication on the master. That is out of scope here, but a likely follow-up question.
+
+### Done in Milestone 5
+
+**Where it lives.** `ReplicationCoordinator.replicate(message, requiredAcks)` dispatches to every secondary and completes its own `CompletableFuture` once `requiredAcks` acks have arrived, or once more than `n − requiredAcks` sends have failed. Acks and failures are counted in per-call `AtomicInteger`s. `MasterNode.appendMsg(text, w)` validates `1 ≤ w ≤ n + 1` before assigning an id and calls `replicate(message, w − 1)` outside the lock.
+
+**What the master log shows** (a `w = 2` write, `secondary2` behind a 1 s link delay, from `WriteConcernTest`):
+
+```
+id=1 w=2 dispatching to [secondary1, secondary2], waiting for 1 ack(s)
+id=1 ack 1/1 from secondary1 (+114ms)
+id=1 has 1 required ack(s), responding after 135ms
+id=1 background ack from secondary2 (+1137ms, 1020ms after the write was answered)
+```
+
+and a write that became impossible (`w = 3`, `secondary2` down):
+
+```
+id=1 w=3 dispatching to [secondary1, secondary2], waiting for 2 ack(s)
+id=1 secondary2 failed (+34ms): ...ReplicationException: Node secondary2 failed to receive message id=1
+id=1 write failed after 41ms: Message id=1: 2 ack(s) impossible, 1 of 2 secondaries failed
+id=1 background ack from secondary1 (+1014ms, 973ms after the write was answered)
+```
+
+**Self-check answers** (Roadmap Iteration 2, questions 1 and 10):
+
+1. *With `w = 1`, does the message still reach every secondary?* Yes. `replicate` calls `transport.send` for every secondary before it decides how long to wait, and never cancels those futures. With `requiredAcks = 0` it simply returns right after dispatching. Each send has a `whenComplete` callback, so a failure that happens after the response is still logged (`failed (+Xms, Yms after the write was answered)`); it can no longer change the client's answer.
+10. *Valid `w` values and their latency:* `w` is an integer from 1 to `n + 1`. With the secondaries' replication delays sorted as d₁ ≤ d₂ ≤ … ≤ dₙ, a write with concern `w` takes about **d₍w−1₎**, the (w−1)-th fastest secondary: `w = 1` takes only the master's local append, and `w = n + 1` takes the slowest secondary (dₙ), which is Iteration 1's blocking behaviour. With the Docker setup (`secondary1` 0 s, `secondary2` 5 s): `w = 1` and `w = 2` answer almost immediately, `w = 3` takes about 5 s.
