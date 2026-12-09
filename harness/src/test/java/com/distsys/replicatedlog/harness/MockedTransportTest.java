@@ -62,9 +62,9 @@ public class MockedTransportTest {
         AtomicReference<Thread> deliveryThread = new AtomicReference<>();
         transport.register(new SecondaryNode("secondary1", 0) {
             @Override
-            public void receiveMessage(Message message) {
+            public ReceiveOutcome receiveMessage(Message message) {
                 deliveryThread.set(Thread.currentThread());
-                super.receiveMessage(message);
+                return super.receiveMessage(message);
             }
         });
 
@@ -128,7 +128,7 @@ public class MockedTransportTest {
     void receiveFailureBecomesReplicationException() {
         transport.register(new SecondaryNode("secondary1", 0) {
             @Override
-            public void receiveMessage(Message message) {
+            public ReceiveOutcome receiveMessage(Message message) {
                 throw new IllegalStateException("simulated node failure");
             }
         });

@@ -1,15 +1,29 @@
 package com.distsys.replicatedlog.secondary;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.LongStream;
 
 import com.distsys.replicatedlog.common.Message;
+import com.distsys.replicatedlog.secondary.SecondaryNode.ReceiveOutcome;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
+import static com.distsys.replicatedlog.secondary.SecondaryNode.ReceiveOutcome.APPLIED;
+import static com.distsys.replicatedlog.secondary.SecondaryNode.ReceiveOutcome.BUFFERED;
+import static com.distsys.replicatedlog.secondary.SecondaryNode.ReceiveOutcome.DUPLICATE;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -21,7 +35,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class SecondaryNodeTest {
 
     @Test
-    void listsReceivedMessagesInArrivalOrder() {
+    void listsMessagesInIdOrder() {
         SecondaryNode node = new SecondaryNode("secondary1", 0);
 
         node.receiveMessage(new Message(1, "first", 1L));
@@ -97,5 +111,153 @@ public class SecondaryNodeTest {
         assertInstanceOf(RuntimeException.class, thrown.get());
         assertInstanceOf(InterruptedException.class, thrown.get().getCause());
         assertTrue(interruptFlagAfter.get(), "interrupt flag must be restored");
+    }
+
+    // ---- total order: only the unbroken prefix 1..k is visible (Milestone 6) ----
+
+    @Test
+    void inOrderArrivalsAreAppliedAtOnce() {
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+
+        assertEquals(List.of(APPLIED, APPLIED, APPLIED), receive(node, 1, 2, 3));
+
+        assertEquals(List.of(1L, 2L, 3L), ids(node));
+        assertEquals(List.of(), node.pendingIds());
+    }
+
+    @Test
+    void messagesAfterAGapAreBufferedNotListed() {
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+
+        assertEquals(List.of(BUFFERED, BUFFERED), receive(node, 2, 3));
+
+        assertEquals(List.of(), ids(node));
+        assertEquals(List.of(2L, 3L), node.pendingIds());
+    }
+
+    @Test
+    void fillingTheGapReleasesEveryBufferedSuccessor() {
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+        receive(node, 2, 3);
+
+        assertEquals(APPLIED, node.receiveMessage(message(1)));
+
+        assertEquals(List.of(1L, 2L, 3L), ids(node));
+        assertEquals(List.of(), node.pendingIds());
+    }
+
+    @Test
+    void messageBehindAGapStaysHidden() {
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+
+        assertEquals(List.of(APPLIED, BUFFERED), receive(node, 1, 3));
+
+        assertEquals(List.of(1L), ids(node));
+        assertEquals(List.of(3L), node.pendingIds());
+    }
+
+    @Test
+    void duplicateOfAVisibleMessageIsIgnored() {
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+
+        assertEquals(List.of(APPLIED, DUPLICATE, APPLIED), receive(node, 1, 1, 2));
+
+        assertEquals(List.of(1L, 2L), ids(node));
+    }
+
+    @Test
+    void duplicateOfAPendingMessageIsIgnored() {
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+
+        assertEquals(List.of(BUFFERED, DUPLICATE, APPLIED, APPLIED), receive(node, 3, 3, 1, 2));
+
+        assertEquals(List.of(1L, 2L, 3L), ids(node));
+    }
+
+    /** A duplicate keeps the first copy: a resend must not replace what is already stored */
+    @Test
+    void duplicateDoesNotReplaceTheStoredMessage() {
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+        node.receiveMessage(new Message(1, "original", 1L));
+
+        node.receiveMessage(new Message(1, "resent", 2L));
+
+        assertEquals(List.of(new Message(1, "original", 1L)), node.listMsgs());
+    }
+
+    @Test
+    void bigJumpForwardIsJustAGap() {
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+
+        assertEquals(BUFFERED, node.receiveMessage(message(5)));
+
+        assertEquals(List.of(), ids(node));
+        assertEquals(List.of(5L), node.pendingIds());
+    }
+
+    /** Ack on receipt (design doc, section 8): every outcome returns normally, so the caller acks */
+    @Test
+    void everyOutcomeReturnsNormallySoTheCallerAcks() {
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+
+        assertDoesNotThrow(() -> receive(node, 2, 2, 1, 1));
+    }
+
+    /**
+     * 1..N delivered from many threads in a shuffled order must end up listed exactly as 1..N.
+     * Fixed seed: a failing order can be replayed.
+     */
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void concurrentShuffledDeliveriesEndUpInIdOrder() throws Exception {
+        int count = 200;
+        int threads = 20;
+        long seed = 42;
+        SecondaryNode node = new SecondaryNode("secondary1", 0);
+        List<Long> shuffled = new ArrayList<>(LongStream.rangeClosed(1, count).boxed().toList());
+        Collections.shuffle(shuffled, new Random(seed));
+
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        try {
+            /* All threads start together, to maximise interleaving */
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<?>> workers = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                int first = t;
+                workers.add(executor.submit(() -> {
+                    start.await();
+                    for (int i = first; i < count; i += threads) {
+                        node.receiveMessage(message(shuffled.get(i)));
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (Future<?> worker : workers) {
+                worker.get();
+            }
+        }
+        finally {
+            executor.shutdownNow();
+        }
+
+        assertEquals(LongStream.rangeClosed(1, count).boxed().toList(), ids(node), "seed=" + seed);
+        assertEquals(List.of(), node.pendingIds(), "seed=" + seed);
+    }
+
+    private static List<ReceiveOutcome> receive(SecondaryNode node, long... messageIds) {
+        List<ReceiveOutcome> outcomes = new ArrayList<>();
+        for (long id : messageIds) {
+            outcomes.add(node.receiveMessage(message(id)));
+        }
+        return outcomes;
+    }
+
+    private static Message message(long id) {
+        return new Message(id, "m" + id, id);
+    }
+
+    private static List<Long> ids(SecondaryNode node) {
+        return node.listMsgs().stream().map(Message::getId).toList();
     }
 }

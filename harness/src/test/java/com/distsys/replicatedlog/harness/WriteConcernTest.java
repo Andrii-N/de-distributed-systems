@@ -144,7 +144,7 @@ public class WriteConcernTest {
     private static SecondaryNode failingSecondary(String nodeId) {
         return new SecondaryNode(nodeId, 0) {
             @Override
-            public void receiveMessage(Message message) {
+            public ReceiveOutcome receiveMessage(Message message) {
                 throw new IllegalStateException(nodeId + " is down");
             }
         };
