@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -65,8 +66,11 @@ public final class ReplicationCoordinator {
         if (requiredAcks == 0) {
             enoughAcks.complete(null);
         }
+        /* When the write was answered (enough acks, or impossible), so background lines can say how much later they came */
+        AtomicLong answeredAt = new AtomicLong();
+        enoughAcks.whenComplete((ignored, error) -> answeredAt.set(System.nanoTime()));
 
-        log.info("id={} dispatching to {}, waiting for {} ack(s)", id, secondaryIds, requiredAcks);
+        log.info("id={} w={} dispatching to {}, waiting for {} ack(s)", id, requiredAcks + 1, secondaryIds, requiredAcks);
         /* send() returns immediately, so all secondaries are contacted in parallel */
         for (String secondaryId : secondaryIds) {
             transport.send(fromId, secondaryId, message).whenComplete((ignored, error) -> {
@@ -75,7 +79,8 @@ public final class ReplicationCoordinator {
                 if (error == null) {
                     int acked = acks.incrementAndGet();
                     if (alreadyAnswered) {
-                        log.info("id={} background ack from {} (+{}ms)", id, secondaryId, elapsedMs);
+                        log.info("id={} background ack from {} (+{}ms, {}ms after the write was answered)",
+                                id, secondaryId, elapsedMs, elapsedMs(answeredAt.get()));
                     }
                     else {
                         log.info("id={} ack {}/{} from {} (+{}ms)", id, acked, requiredAcks, secondaryId, elapsedMs);
@@ -88,7 +93,8 @@ public final class ReplicationCoordinator {
                     Throwable cause = unwrap(error);
                     int failed = failures.incrementAndGet();
                     log.warn("id={} {} failed (+{}ms){}: {}", id, secondaryId, elapsedMs,
-                            alreadyAnswered ? " in the background" : "", cause.toString());
+                            alreadyAnswered ? ", " + elapsedMs(answeredAt.get()) + "ms after the write was answered" : "",
+                            cause.toString());
                     if (failed == allowedFailures + 1) {
                         enoughAcks.completeExceptionally(new ReplicationException("Message id=" + id + ": " + requiredAcks
                                 + " ack(s) impossible, " + failed + " of " + n + " secondaries failed", cause));
