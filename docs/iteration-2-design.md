@@ -220,3 +220,24 @@ id=1 background ack from secondary1 (+1014ms, 973ms after the write was answered
 
 1. *With `w = 1`, does the message still reach every secondary?* Yes. `replicate` calls `transport.send` for every secondary before it decides how long to wait, and never cancels those futures. With `requiredAcks = 0` it simply returns right after dispatching. Each send has a `whenComplete` callback, so a failure that happens after the response is still logged (`failed (+Xms, Yms after the write was answered)`); it can no longer change the client's answer.
 10. *Valid `w` values and their latency:* `w` is an integer from 1 to `n + 1`. With the secondaries' replication delays sorted as d₁ ≤ d₂ ≤ … ≤ dₙ, a write with concern `w` takes about **d₍w−1₎**, the (w−1)-th fastest secondary: `w = 1` takes only the master's local append, and `w = n + 1` takes the slowest secondary (dₙ), which is Iteration 1's blocking behaviour. With the Docker setup (`secondary1` 0 s, `secondary2` 5 s): `w = 1` and `w = 2` answer almost immediately, `w = 3` takes about 5 s.
+
+## 8. Total order on the secondaries (Milestone 6)
+
+Since Milestone 4, messages can reach a secondary out of order (`TotalOrderTest`). A secondary therefore keeps out-of-order arrivals in a hold-back buffer and **lists only the unbroken prefix** `1, 2, …, k` of the master's log: never `#4` without `#3`, never a duplicate. A secondary may lag behind the master, but what it shows is always a prefix of what the master shows.
+
+### Decision: a secondary acks on receipt, not when the message becomes visible
+
+A secondary acknowledges a message as soon as it has **stored** it, whether the message is immediately visible or waiting in the buffer behind a gap. The ack means "I have it", not "I list it".
+
+What this means for write concern:
+- A write concern counts secondaries that **received** the message. `w = 3` returning means every secondary has stored it.
+- It does **not** mean every secondary's `GET /messages` shows it yet. If an earlier message is still on its way to that secondary, the new one stays hidden until the gap fills. Reads can lag behind acks.
+- This matches the spec's acceptance check, where `S2: [Msg1, (Msg2), (Msg3)]` marks messages that may not be listed yet.
+
+Why not ack when visible:
+- **Head-of-line blocking:** one missing message would hold back the acks of every later message on that secondary, so a single slow delivery would slow down unrelated writes.
+- **Deadlock risk:** the receive call would have to block until the gap fills. A transport that delivers a later message first and then the earlier one *on the same thread* (as `reorderMessages` might, Milestone 7) would never deliver the earlier one, because its thread is stuck waiting for it.
+- **No natural end to the wait:** if a message never arrives, the blocked receive never returns without extra timeout logic.
+- **Simpler and honest:** "stored" is exactly what the secondary can promise at that moment.
+
+Duplicates are acked too (HTTP `200`), even though they change nothing. From Iteration 3, a master that retries after a lost ack needs that `200` to stop retrying; an error response would make it retry forever.
