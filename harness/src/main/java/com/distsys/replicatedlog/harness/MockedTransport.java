@@ -101,6 +101,23 @@ public final class MockedTransport implements Transport, AutoCloseable {
     }
 
     /**
+     * Holds the next {@code count} messages on the link from -> to, then delivers them in reverse order
+     * (design doc section 9). One-shot: afterwards the link delivers normally again. The test must send at
+     * least {@code count} messages to that link; held messages fail on {@link #close()}.
+     *
+     * @throws IllegalArgumentException if count &lt; 2
+     * @throws IllegalStateException if a batch on this link is still filling
+     */
+    public void reorderMessages(String from, String to, int count) {
+        Objects.requireNonNull(from, "from");
+        Objects.requireNonNull(to, "to");
+        if (count < 2) {
+            throw new IllegalArgumentException("Reordering needs at least 2 messages, got: " + count);
+        }
+        /* TODO Milestone 7.4: hold the batch, release it reversed; MockedTransportTest has the red tests */
+    }
+
+    /**
      * Copy of the deliveries so far, in the order they reached the nodes
      */
     public List<Delivery> deliveries() {

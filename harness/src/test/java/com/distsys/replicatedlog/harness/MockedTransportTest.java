@@ -2,12 +2,15 @@ package com.distsys.replicatedlog.harness;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.LongStream;
@@ -19,6 +22,7 @@ import com.distsys.replicatedlog.secondary.SecondaryNode;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -28,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * MockedTransport alone, checked against the Transport contract with plain SecondaryNodes and no master
  */
+@Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public class MockedTransportTest {
 
     private static final Message M1 = new Message(1, "m1", 1L);
@@ -213,6 +218,208 @@ public class MockedTransportTest {
         CompletableFuture<Void> future = assertDoesNotThrow(() -> transport.send("master", "secondary1", M1));
 
         assertFailsWithReplicationException(future);
+    }
+
+    /* ---- reorderMessages (Milestone 7, design doc section 9) ---- */
+
+    @Test
+    void reorderedLinkHoldsMessagesUntilTheBatchIsFull() throws Exception {
+        SecondaryNode secondary = register("secondary1");
+        transport.reorderMessages("master", "secondary1", 2);
+
+        CompletableFuture<Void> first = transport.send("master", "secondary1", M1);
+        Thread.sleep(200);
+
+        assertFalse(first.isDone(), "a held message must not be acked before its batch is released");
+        assertTrue(transport.deliveries().isEmpty(), "a held message must not be delivered");
+        assertTrue(secondary.listMsgs().isEmpty());
+        assertTrue(secondary.pendingIds().isEmpty(), "the node must not have the held message at all");
+    }
+
+    @Test
+    void fullBatchIsDeliveredInReverseOrder() throws Exception {
+        SecondaryNode secondary = register("secondary1");
+        transport.reorderMessages("master", "secondary1", 2);
+
+        CompletableFuture<Void> first = transport.send("master", "secondary1", M1);
+        CompletableFuture<Void> second = transport.send("master", "secondary1", M2);
+        CompletableFuture.allOf(first, second).get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(2L, 1L), deliveredIds("secondary1"));
+        /* The node's hold-back buffer (Milestone 6) restores the order */
+        assertEquals(List.of(M1, M2), secondary.listMsgs());
+    }
+
+    @Test
+    void reverseOrderHoldsForLargerBatches() throws Exception {
+        register("secondary1");
+        transport.reorderMessages("master", "secondary1", 3);
+
+        sendAll("secondary1", 1, 3).get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(3L, 2L, 1L), deliveredIds("secondary1"));
+    }
+
+    @Test
+    void reorderIsOneShot() throws Exception {
+        register("secondary1");
+        transport.reorderMessages("master", "secondary1", 2);
+        sendAll("secondary1", 1, 2).get(5, TimeUnit.SECONDS);
+
+        /* Not held: completes on its own, without a partner message */
+        transport.send("master", "secondary1", message(3)).get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(2L, 1L, 3L), deliveredIds("secondary1"));
+    }
+
+    @Test
+    void otherLinksAreNotHeld() throws Exception {
+        register("secondary1");
+        SecondaryNode other = register("secondary2");
+        transport.reorderMessages("master", "secondary1", 2);
+
+        CompletableFuture<Void> held = transport.send("master", "secondary1", M1);
+        transport.send("master", "secondary2", M1).get(5, TimeUnit.SECONDS);
+        /* Give an unheld delivery to secondary1 time to finish, so the assertion below means "held", not "slow" */
+        Thread.sleep(100);
+
+        assertEquals(List.of(M1), other.listMsgs());
+        assertFalse(held.isDone(), "secondary1's link is still holding m1");
+    }
+
+    @Test
+    void reordersOnDifferentLinksAreIndependent() throws Exception {
+        register("secondary1");
+        register("secondary2");
+        transport.reorderMessages("master", "secondary1", 2);
+        transport.reorderMessages("master", "secondary2", 2);
+
+        CompletableFuture.allOf(sendAll("secondary1", 1, 2), sendAll("secondary2", 1, 2)).get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(2L, 1L), deliveredIds("secondary1"));
+        assertEquals(List.of(2L, 1L), deliveredIds("secondary2"));
+    }
+
+    @Test
+    void linkDelayStillAppliesToTheReleasedBatch() throws Exception {
+        long delayMs = 300;
+        register("secondary1");
+        transport.setDelay("master", "secondary1", delayMs);
+        transport.reorderMessages("master", "secondary1", 2);
+
+        CompletableFuture<Void> first = transport.send("master", "secondary1", M1);
+        long batchFullAt = System.nanoTime();
+        CompletableFuture<Void> second = transport.send("master", "secondary1", M2);
+        CompletableFuture.allOf(first, second).get(5, TimeUnit.SECONDS);
+
+        assertTrue(elapsedMs(batchFullAt) >= delayMs, "the released batch should still wait for the link delay");
+        assertEquals(List.of(2L, 1L), deliveredIds("secondary1"));
+    }
+
+    @Test
+    void failingDeliveryInABatchFailsOnlyItsOwnMessage() throws Exception {
+        transport.register(new SecondaryNode("secondary1", 0) {
+            @Override
+            public ReceiveOutcome receiveMessage(Message message) {
+                if (message.getId() == 2) {
+                    throw new IllegalStateException("simulated failure for id=2");
+                }
+                return super.receiveMessage(message);
+            }
+        });
+        transport.reorderMessages("master", "secondary1", 2);
+
+        CompletableFuture<Void> first = transport.send("master", "secondary1", M1);
+        CompletableFuture<Void> second = transport.send("master", "secondary1", M2);
+
+        assertFailsWithReplicationException(second);
+        first.get(5, TimeUnit.SECONDS);
+        assertEquals(List.of(2L, 1L), deliveredIds("secondary1"), "id=1 is still delivered after id=2 failed");
+    }
+
+    @Test
+    void closeFailsHeldMessages() {
+        register("secondary1");
+        transport.reorderMessages("master", "secondary1", 2);
+        CompletableFuture<Void> held = transport.send("master", "secondary1", M1);
+
+        transport.close();
+
+        assertFailsWithReplicationException(held);
+    }
+
+    @Test
+    void rejectsBatchSmallerThanTwo() {
+        assertThrows(IllegalArgumentException.class, () -> transport.reorderMessages("master", "secondary1", 1));
+        assertThrows(IllegalArgumentException.class, () -> transport.reorderMessages("master", "secondary1", 0));
+    }
+
+    @Test
+    void rejectsSecondReorderWhileBatchIsFilling() {
+        register("secondary1");
+        transport.reorderMessages("master", "secondary1", 2);
+        transport.send("master", "secondary1", M1);
+
+        assertThrows(IllegalStateException.class, () -> transport.reorderMessages("master", "secondary1", 2));
+    }
+
+    @Test
+    void newReorderIsAllowedAfterTheBatchWasReleased() throws Exception {
+        register("secondary1");
+        transport.reorderMessages("master", "secondary1", 2);
+        sendAll("secondary1", 1, 2).get(5, TimeUnit.SECONDS);
+
+        transport.reorderMessages("master", "secondary1", 2);
+        sendAll("secondary1", 3, 4).get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(2L, 1L, 4L, 3L), deliveredIds("secondary1"));
+    }
+
+    @Test
+    void unknownTargetOnAReorderedLinkFailsAtSendTime() {
+        transport.reorderMessages("master", "secondary9", 2);
+
+        CompletableFuture<Void> future = transport.send("master", "secondary9", M1);
+
+        assertTrue(future.isCompletedExceptionally(), "unknown target must fail at once, not be held");
+        assertFailsWithReplicationException(future);
+    }
+
+    /* Holding and the "batch full?" check race when sends are concurrent; every message must arrive exactly once */
+    @Test
+    void concurrentSendsFillTheBatchExactlyOnce() throws Exception {
+        int count = 10;
+        register("secondary1");
+        transport.reorderMessages("master", "secondary1", count);
+
+        List<CompletableFuture<Void>> sends = new CopyOnWriteArrayList<>();
+        try (ExecutorService senders = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int id = 1; id <= count; id++) {
+                Message message = message(id);
+                senders.submit(() -> sends.add(transport.send("master", "secondary1", message)));
+            }
+        }
+        CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
+
+        List<Long> delivered = deliveredIds("secondary1");
+        assertEquals(LongStream.rangeClosed(1, count).boxed().toList(), delivered.stream().sorted().toList(),
+                "every message must be delivered exactly once, got " + delivered);
+    }
+
+    private CompletableFuture<Void> sendAll(String to, long firstId, long lastId) {
+        List<CompletableFuture<Void>> sends = new ArrayList<>();
+        for (long id = firstId; id <= lastId; id++) {
+            sends.add(transport.send("master", to, message(id)));
+        }
+        return CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new));
+    }
+
+    private List<Long> deliveredIds(String to) {
+        return transport.deliveries().stream().filter(d -> d.to().equals(to)).map(Delivery::messageId).toList();
+    }
+
+    private static Message message(long id) {
+        return new Message(id, "m" + id, id);
     }
 
     private SecondaryNode register(String nodeId) {
