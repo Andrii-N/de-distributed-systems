@@ -165,6 +165,8 @@ Goal: the spec's harness method. It deterministically reorders the next N messag
 
 `transport.reorderMessages(masterNode, secondaryNode1, messagesCount = 2)` means: "on the link master → S1, hold the next 2 messages, then deliver them in a different order."
 
+> **Decided** (see [docs/iteration-2-design.md](docs/iteration-2-design.md), section 9): reversed order; one-shot; `count < 2` and overlapping batches rejected; no flush timer, held messages fail on `close()`; one release task delivers the batch sequentially; single-threaded tests use `w = 1` (or `w = 2`), never `w = 3`.
+
 Design decisions to write down:
 - **Which order?** Reversed is deterministic and easy to reason about. Shuffled with a fixed seed is more general. Start with reversed.
 - **One-shot or permanent?** Once N messages have been reordered, does the link go back to normal? One-shot matches the spec's example best.

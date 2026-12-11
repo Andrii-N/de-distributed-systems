@@ -286,3 +286,36 @@ So one private lock guards visible, pending and `nextExpected` together. The cri
 `nextExpected` and the master's id counter live in memory. If the **master restarts while the secondaries keep running**, the master starts again at id 1, and every secondary already has `nextExpected > 1`. Each new message therefore hits the duplicate check: it is **silently dropped, yet acked with `200`**. The master reports success, and the new messages never appear on any secondary.
 
 Restarting the whole stack (`docker compose down && up`) is fine, because all nodes start empty.
+
+## 9. Deterministic reordering in the harness (Milestone 7)
+
+`MockedTransport.reorderMessages(from, to, count)` makes one link hold its next `count` messages and then deliver them in a different order. It exists so a test can force out-of-order arrival *on purpose* and show the hold-back buffer from section 8 doing its job, without depending on random jitter.
+
+Example: `reorderMessages(MASTER_ID, "secondary1", 2)`, then `appendMsg("m1")` and `appendMsg("m2")`. `secondary1` receives m2 first, buffers it, then receives m1 and shows `m1, m2`.
+
+### Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| API shape | `reorderMessages(String from, String to, int count)` | Logical node ids, like `setDelay`. The spec passes node objects, but the transport only knows names (section 5). |
+| Which order | **Reversed**: the batch `m1, m2, m3` is delivered as `m3, m2, m1` | Deterministic and easy to assert on; no seed involved. A seeded shuffle adds nothing for the spec's `count = 2`. |
+| One-shot or permanent | **One-shot** | After `count` messages are released, the link goes back to normal delivery. This matches the spec's example, and later messages in the same test behave predictably. |
+| `count < 2` | `IllegalArgumentException` | Holding a single message reorders nothing; it would only add a hidden wait. |
+| A second call while a batch on the same link is still filling | `IllegalStateException` | Two overlapping batches on one link have no clear meaning. Batches on *different* links are independent. |
+| Unknown node | Same as `send`: the message's future fails with `ReplicationException` at send time | One rule for unknown targets across the transport. |
+| Fewer than `count` messages ever arrive | **No flush timer.** The test must send at least `count` messages to that link. | A timer would bring timing back into a method whose point is determinism. A test that forgets a message hangs visibly (and hits its `@Timeout`) instead of passing by accident. |
+| Held messages at `close()` | Their futures fail with `ReplicationException("Transport is closed")` | No caller is left waiting forever after teardown; this matches how `send` behaves after `close()`. |
+| How the batch is released | **One task** delivers the whole batch in reverse order, one message after another, completing each message's future right after its own delivery | Separate async deliveries would race each other, and "reversed" would no longer be guaranteed. Completing each future individually keeps acks per message, as on a normal link. |
+| Link delay on release | One delay is picked for the link (as in `send`), then the batch is delivered | `setDelay` stays meaningful on a reordered link, and the delay never splits the batch. |
+| A node fails during the release | Only that message's future fails; the rest of the batch is still delivered | Same as the transport contract: one failed delivery doesn't affect others. |
+| What `deliveries()` records | The actual delivery order, so a reordered batch appears reversed | Tests assert the reorder really happened; without that, a passing ordering test proves nothing. |
+| Thread safety | Holding a message and checking "is the batch full?" happen under one lock; the release runs outside it | `send` is called concurrently by the coordinator. Adding and checking is a compound action (sections 4 and 8); delivering under the lock would block every other send. |
+
+### Consequence for tests: which write concern can be issued from one thread
+
+While a batch is filling, a held message is not acked by that secondary. A test that issues its appends **one after another on one thread** only works if the first `appendMsg` can return without the held secondary's ack:
+- `w = 1` (the default, section 1) waits for no secondary, so the spec's example works single-threaded.
+- `w = 2` with two secondaries can be satisfied by the secondary whose link is *not* reordered.
+- `w = 3` needs the held secondary's ack for m1, but m2 is only sent after `appendMsg("m1")` returns: a **deadlock**. Such a test must issue its appends from separate threads.
+
+Ack on receipt (section 8) is what keeps the release itself safe: the release thread delivers m2, which is buffered and acked at once, then delivers m1. With ack on visible, m2's receive would block waiting for m1, which can only come next *on that same thread*.
