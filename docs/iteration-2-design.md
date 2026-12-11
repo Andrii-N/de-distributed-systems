@@ -241,3 +241,48 @@ Why not ack when visible:
 - **Simpler and honest:** "stored" is exactly what the secondary can promise at that moment.
 
 Duplicates are acked too (HTTP `200`), even though they change nothing. From Iteration 3, a master that retries after a lost ack needs that `200` to stop retrying; an error response would make it retry forever.
+
+### Structure: visible, pending, `nextExpected`
+
+`SecondaryNode` keeps three pieces of state:
+
+| State | Type | Meaning |
+|---|---|---|
+| visible | `MessageStore` (a list) | the unbroken prefix `1 … nextExpected − 1`; what `GET /messages` returns |
+| pending | `TreeMap<Long, Message>` | stored, but hidden behind a gap; sorted by id |
+| `nextExpected` | `long`, starts at 1 | the id the visible prefix is waiting for |
+
+A receive runs three steps:
+1. **Duplicate check.** `id < nextExpected` (already visible) or `pending` already has the id: return `DUPLICATE`, keep the first copy.
+2. **Buffer.** Put the message into `pending`.
+3. **Drain.** While `pending` holds `nextExpected`, move it to visible and increment `nextExpected`. If anything moved, the outcome is `APPLIED`, otherwise `BUFFERED`.
+
+One arrival can release many messages: in `2, 3, 1`, the first two are `BUFFERED` and `1` makes `1, 2, 3` visible at once.
+
+The secondary log shows each outcome (from `SecondaryNodeTest`; duplicates only appear once something resends, from Milestone 7's harness or Iteration 3's retries):
+
+```
+secondary1 buffered id=2, waiting for id=1 (pending [2])
+secondary1 buffered id=3, waiting for id=1 (pending [2, 3])
+secondary1 applied id=1 (visible up to 3)
+secondary1 ignored duplicate id=2
+```
+
+### Why one lock covers all three
+
+The steps are a **compound action**, the same problem as on the master in section 4. Each step reads what the previous one wrote: the duplicate check reads `nextExpected` and `pending`, and the drain changes both. Thread-safe pieces (a synchronized list, a `ConcurrentSkipListMap`, an `AtomicLong`) make each single call safe, but not the sequence. Two interleavings that break it without the lock:
+- Two copies of id 5 both pass the duplicate check before either is stored, and id 5 becomes visible twice.
+- Thread A drains up to 4 and is about to move 5; thread B stores 5 and drains it too. 5 is appended twice, or `nextExpected` skips an id.
+
+So one private lock guards visible, pending and `nextExpected` together. The critical section is short (a map lookup and a few appends). The simulated replication delay and the log line run **outside** it, so a slow ack never blocks other arrivals or readers. `listMsgs()` takes no lock: visible only grows, under the lock, and `MessageStore.snapshot()` copies it atomically, so a reader always gets a prefix.
+
+**How the tests prove it:**
+- `SecondaryNodeTest` drives the node directly: gaps, filling a gap, duplicates of visible and pending messages, and 200 shuffled ids from 20 threads.
+- `TotalOrderTest` runs the cluster: concurrent writes with jitter end with the same order on every node, and `secondaryNeverShowsAGapWhileWritesArrive` samples the secondaries *while* messages arrive, so a node that shows gaps temporarily fails too.
+- Mutations (drain only the arrival, skip the duplicate check, no lock, list pending messages too) were each caught; the "no lock" one only by the concurrency test, as a race.
+
+### Known limitation: a master restart is not detected
+
+`nextExpected` and the master's id counter live in memory. If the **master restarts while the secondaries keep running**, the master starts again at id 1, and every secondary already has `nextExpected > 1`. Each new message therefore hits the duplicate check: it is **silently dropped, yet acked with `200`**. The master reports success, and the new messages never appear on any secondary.
+
+Restarting the whole stack (`docker compose down && up`) is fine, because all nodes start empty.
