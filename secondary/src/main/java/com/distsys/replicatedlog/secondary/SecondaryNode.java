@@ -82,22 +82,28 @@ public class SecondaryNode {
     }
 
     public ReceiveOutcome receiveMessage(Message message) {
-        ReceiveOutcome outcome = store(message);
+        Receipt receipt = store(message);
+        logReceipt(message.getId(), receipt);
 
         /* Delay after storing, prior to ack - so GET mid-delay already reflects the message.
            Outside the lock: a slow ack must not block other arrivals or readers */
-        log.info("{} received id={} -> {}, simulating delay of {}ms", nodeId, message.getId(), outcome, replicationDelayMs);
+        if (replicationDelayMs > 0) {
+            log.debug("{} simulating delay of {}ms before acking id={}", nodeId, replicationDelayMs, message.getId());
+        }
         sleep(replicationDelayMs);
-        return outcome;
+        return receipt.outcome();
     }
 
+    /* The outcome plus the state right after it, captured under the lock so the log line is consistent */
+    private record Receipt(ReceiveOutcome outcome, long nextExpected, List<Long> pendingIds) {}
+
     /* The three receive steps in one critical section: each step reads what the previous one wrote */
-    private ReceiveOutcome store(Message message) {
+    private Receipt store(Message message) {
         long id = message.getId();
         synchronized (lock) {
             /* (1) Duplicate: already visible or already waiting; keep the first copy */
             if (id < nextExpected || pending.containsKey(id)) {
-                return ReceiveOutcome.DUPLICATE;
+                return new Receipt(ReceiveOutcome.DUPLICATE, nextExpected, List.of());
             }
             /* (2) Buffer */
             pending.put(id, message);
@@ -109,7 +115,20 @@ public class SecondaryNode {
                 nextExpected++;
                 applied = true;
             }
-            return applied ? ReceiveOutcome.APPLIED : ReceiveOutcome.BUFFERED;
+            return applied
+                    ? new Receipt(ReceiveOutcome.APPLIED, nextExpected, List.of())
+                    : new Receipt(ReceiveOutcome.BUFFERED, nextExpected, new ArrayList<>(pending.keySet()));
+        }
+    }
+
+    /* One line per receive, logged outside the lock */
+    private void logReceipt(long id, Receipt receipt) {
+        switch (receipt.outcome()) {
+            case APPLIED -> log.info("{} applied id={} (visible up to {})",
+                    nodeId, id, receipt.nextExpected() - 1);
+            case BUFFERED -> log.info("{} buffered id={}, waiting for id={} (pending {})",
+                    nodeId, id, receipt.nextExpected(), receipt.pendingIds());
+            case DUPLICATE -> log.info("{} ignored duplicate id={}", nodeId, id);
         }
     }
 
