@@ -1,6 +1,9 @@
 package com.distsys.replicatedlog.secondary;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,9 +25,6 @@ import com.distsys.replicatedlog.common.MessageStore;
  * alone can't make the combination atomic. The simulated delay runs outside the lock.
  *
  * Acks on receipt: the caller acks once receiveMessage returns, whatever the outcome, duplicates included.
- *
- * TODO Milestone 6.6: still Iteration 1 behaviour (append in arrival order, everything APPLIED, nothing pending);
- * SecondaryNodeTest has the ordering tests that are red until then.
  */
 public class SecondaryNode {
 
@@ -40,7 +40,14 @@ public class SecondaryNode {
 
     private static final Logger log = LoggerFactory.getLogger(SecondaryNode.class);
 
+    /* Guards visible, pending and nextExpected together; private so no outside code can hold it */
+    private final Object lock = new Object();
+    /* visible: the unbroken prefix 1..nextExpected-1; appended to only under lock */
     private final MessageStore messages = new MessageStore();
+    /* pending: stored but hidden behind a gap, sorted by id */
+    private final NavigableMap<Long, Message> pending = new TreeMap<>();
+    /* The id the visible prefix is waiting for */
+    private long nextExpected = 1;
     /* Logical name (e.g. "secondary1"); the id the master and the transport address this node by */
     private final String nodeId;
     private final long replicationDelayMs;
@@ -69,18 +76,41 @@ public class SecondaryNode {
      * Ids stored but not yet visible, in ascending order (a copy; for tests and logs)
      */
     public List<Long> pendingIds() {
-        return List.of();
+        synchronized (lock) {
+            return new ArrayList<>(pending.keySet());
+        }
     }
 
     public ReceiveOutcome receiveMessage(Message message) {
-        /* Replicate message*/
-        messages.append(message);
+        ReceiveOutcome outcome = store(message);
 
-        /* Delay after replication, prior to ack - so GET mid-delay includes message */
-        log.info("{} stored message id={}, simulating delay of {}ms", nodeId, message.getId(), replicationDelayMs);
-
+        /* Delay after storing, prior to ack - so GET mid-delay already reflects the message.
+           Outside the lock: a slow ack must not block other arrivals or readers */
+        log.info("{} received id={} -> {}, simulating delay of {}ms", nodeId, message.getId(), outcome, replicationDelayMs);
         sleep(replicationDelayMs);
-        return ReceiveOutcome.APPLIED;
+        return outcome;
+    }
+
+    /* The three receive steps in one critical section: each step reads what the previous one wrote */
+    private ReceiveOutcome store(Message message) {
+        long id = message.getId();
+        synchronized (lock) {
+            /* (1) Duplicate: already visible or already waiting; keep the first copy */
+            if (id < nextExpected || pending.containsKey(id)) {
+                return ReceiveOutcome.DUPLICATE;
+            }
+            /* (2) Buffer */
+            pending.put(id, message);
+            /* (3) Drain: release the arrival and every buffered successor it unblocks */
+            boolean applied = false;
+            Message next;
+            while ((next = pending.remove(nextExpected)) != null) {
+                messages.append(next);
+                nextExpected++;
+                applied = true;
+            }
+            return applied ? ReceiveOutcome.APPLIED : ReceiveOutcome.BUFFERED;
+        }
     }
 
 
