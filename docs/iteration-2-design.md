@@ -319,3 +319,60 @@ While a batch is filling, a held message is not acked by that secondary. A test 
 - `w = 3` needs the held secondary's ack for m1, but m2 is only sent after `appendMsg("m1")` returns: a **deadlock**. Such a test must issue its appends from separate threads.
 
 Ack on receipt (section 8) is what keeps the release itself safe: the release thread delivers m2, which is buffered and acked at once, then delivers m1. With ack on visible, m2's receive would block waiting for m1, which can only come next *on that same thread*.
+
+### Done in Milestone 7
+
+**Where it lives.** `MockedTransport.reorderMessages` registers a `Batch` for the link in a map guarded by one private lock. `send` on that link adds the message and its not-yet-completed future to the batch. The send that fills it removes the batch (one-shot) and submits **one** release task, outside the lock, which delivers the held messages reversed through the normal `deliver(...)` path and completes each future after its own delivery. `close()` fails the futures of batches that are still filling.
+
+**The spec's example** (`ReorderTest`, single-threaded, default `w = 1`). Both writes are answered before secondary1 has anything. Then the batch is released, secondary1 buffers m2 and applies both when m1 arrives:
+
+```
+master -> secondary1: holding the next 2 messages to deliver them reversed
+id=1 w=1 dispatching to [secondary1, secondary2], waiting for 0 ack(s)
+master -> secondary1: holding id=1 (1/2 for reorder)
+id=1 has 0 required ack(s), responding after 0ms
+id=2 w=1 dispatching to [secondary1, secondary2], waiting for 0 ack(s)
+master -> secondary1: holding id=2 (2/2 for reorder)
+id=2 has 0 required ack(s), responding after 0ms
+master -> secondary1: releasing reordered batch [2, 1]
+master -> secondary1: delivering message id=2 (link delay 0ms)
+secondary1 buffered id=2, waiting for id=1 (pending [2])
+master -> secondary1: delivering message id=1 (link delay 0ms)
+secondary1 applied id=1 (visible up to 2)
+```
+
+(secondary2's lines are left out; its link isn't reordered.)
+
+**The trap, traced** (`writeThatNeedsTheHeldSecondaryWaitsForTheBatch`). `appendMsg("m1", 3)` runs on a background thread and needs both secondaries. secondary2 acks at once, secondary1 holds m1:
+
+```
+id=1 w=3 dispatching to [secondary1, secondary2], waiting for 2 ack(s)
+master -> secondary1: holding id=1 (1/2 for reorder)
+id=1 ack 1/2 from secondary2 (+23ms)
+                                                   <- the write is stuck here: the test checks it after 300 ms
+id=2 w=1 dispatching to [secondary1, secondary2], waiting for 0 ack(s)    <- the test thread sends m2
+master -> secondary1: holding id=2 (2/2 for reorder)
+master -> secondary1: releasing reordered batch [2, 1]
+secondary1 buffered id=2, waiting for id=1 (pending [2])
+id=2 background ack from secondary1 (+11ms, 11ms after the write was answered)
+secondary1 applied id=1 (visible up to 2)
+id=1 ack 2/2 from secondary1 (+271ms)
+id=1 has 2 required ack(s), responding after 272ms
+```
+
+Had the test thread called `appendMsg("m1", 3)` itself, it would wait at the marked line forever: the only thing that releases m1 is m2, and m2 can't be sent until that call returns. `w = 1` waits for nobody, and `w = 2` is answered by secondary2, so both return. Only `w = 3` needs the held secondary.
+
+The trace also shows why **ack on receipt** matters for the release: m2 is buffered *and acked* before m1 is delivered on the same thread. With ack on visible, m2's receive would block on that thread waiting for m1, which can only come after it.
+
+**How the tests prove it:**
+- `MockedTransportTest` (14 reorder tests): holding, reverse order for 2 and 3, one-shot, independent links, link delay, a failing delivery inside a batch, `close()`, the rejections, and concurrent senders filling one batch.
+- `ReorderTest` (3 tests): the spec's example on a full cluster, `w = 2` answered by the unheld secondary, and `w = 3` waiting for the batch.
+
+**Mutations** (each applied, run, reverted):
+
+| Mutation | Caught by |
+|---|---|
+| Release in arrival order instead of reversed | 7 `MockedTransportTest` ordering tests, every run |
+| No lock around hold / "batch full?" | `concurrentSendsFillTheBatchExactlyOnce`, 3 of 3 runs (a race, so not guaranteed) |
+| Release as separate async deliveries, one per message | Every run, but a different set of tests each time: the order becomes luck, which is exactly why the release is one task |
+| Secondary ordering off (Milestone 6 reverted to arrival-order append) | All 3 `ReorderTest` tests: `secondary1 ... lists [m2, m1]` |
