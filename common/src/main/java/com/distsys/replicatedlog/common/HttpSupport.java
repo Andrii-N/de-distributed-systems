@@ -73,6 +73,44 @@ public final class HttpSupport {
         return parsePort(raw);
     }
 
+    /** Write concern when the body has no "w" field: the master only (design doc, section 1) */
+    public static final int DEFAULT_WRITE_CONCERN = 1;
+
+    /**
+     * Reads the write concern "w" from a POST /messages body (design doc, section 1): absent means
+     * {@link #DEFAULT_WRITE_CONCERN}; otherwise it must be a JSON number that is an integer in 1..max,
+     * where max is the number of nodes (master + secondaries).
+     *
+     * @throws IllegalArgumentException with the rule that failed, meant for a 400 response body
+     */
+    public static int parseWriteConcern(JsonObject body, int max) {
+        if (!body.has("w")) {
+            return DEFAULT_WRITE_CONCERN;
+        }
+        /* An explicit null is present, not absent: it fails the number check below on purpose */
+        JsonElement raw = body.get("w");
+        if (!raw.isJsonPrimitive() || !raw.getAsJsonPrimitive().isNumber()) {
+            throw new IllegalArgumentException("Field w must be a JSON number, got: " + raw);
+        }
+        /* Strict: only an integer literal. intValueExact alone would still accept 3.0 (zero fraction) and 3e0,
+           so check the literal as the client wrote it; Gson keeps the original text of a parsed number */
+        if (!raw.getAsString().matches("-?\\d+")) {
+            throw new IllegalArgumentException("Field w must be an integer literal between 1 and " + max + ", got: " + raw);
+        }
+        /* Gson's getAsInt would wrap 4294967298 to 2; intValueExact fails instead */
+        int w;
+        try {
+            w = raw.getAsBigDecimal().intValueExact();
+        }
+        catch (ArithmeticException e) {
+            throw new IllegalArgumentException("Field w must be an integer between 1 and " + max + ", got: " + raw, e);
+        }
+        if (w < 1 || w > max) {
+            throw new IllegalArgumentException("Field w must be between 1 and " + max + ", got: " + w);
+        }
+        return w;
+    }
+
     public static JsonObject parseBody(String body) {
         JsonElement parsed = JsonParser.parseString(body);
         if (!parsed.isJsonObject()) {

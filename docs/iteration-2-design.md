@@ -32,7 +32,7 @@ With `n` configured secondaries (from `SECONDARY_URLS`), the only valid values a
 | `w` absent | treated as `1` |
 | `1` … `n + 1` | accepted |
 | `0`, negative, `> n + 1` | `400 Bad Request` |
-| not an integer: `2.5`, `"2"`, `true`, `null`, an object | `400 Bad Request` |
+| not an integer literal: `2.5`, `3.0`, `3e0`, `"2"`, `true`, `null`, an object | `400 Bad Request` (strict: `3.0` is rejected although its value is integral) |
 
 Notes:
 - An explicit `"w": null` is **rejected**, not treated as missing. "Absent" and "present but empty" are different inputs, and accepting `null` usually hides a client bug.
