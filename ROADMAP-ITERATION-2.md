@@ -205,6 +205,8 @@ Setup: M + S1 (no delay) + S2 (delay 5-10 s; use shorter delays in the test, for
 
 Goal: the real services speak the new API.
 
+> **Decided** (see [docs/iteration-2-design.md](docs/iteration-2-design.md), section 11): `w` parsed by a pure `HttpSupport.parseWriteConcern`; 400 / 502 / 500 mapping; `MasterApplication.start(port)` for HTTP tests; the secondary sleeps **before** storing; `REPLICATION_DELAY_MIN_MS` / `MAX_MS` (old `REPLICATION_DELAY_MS` still sets both); the two adapter bugs from Milestone 2 are fixed here.
+
 - **Master `POST /messages`:** parse and validate `w` according to your Milestone 1 decisions, call `MasterNode.appendMsg(text, w)`, and map errors (400 for bad `w`, 502 when acks are impossible).
 - **Master knows `n`:** the number of configured secondaries bounds `w`. Read it from `SECONDARY_URLS` as before.
 - **Secondary delay placement:** move the sleep **before** the message is stored, so a delayed secondary really lacks the message during the window. Note how this reverses the Iteration 1 choice ("GET mid-delay includes message") and why.

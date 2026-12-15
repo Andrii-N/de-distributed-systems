@@ -389,7 +389,7 @@ The system has two ways to make a secondary slow. They are not the same thing:
 |---|---|---|
 | Configured by | `MockedTransport.setDelay(from, to, …)` | `SecondaryNode` constructor; `REPLICATION_DELAY_MS` in Docker |
 | Exists in | the harness only | both; it is the **only** delay in Docker, where `HttpTransport` sends at once |
-| Runs | **before** delivery: the message waits in the transport | **after** storing (until Milestone 9), before `receiveMessage` returns |
+| Runs | **before** delivery: the message waits in the transport | **after** storing until Milestone 9, **before** storing since (section 11); in both cases before `receiveMessage` returns |
 | What the secondary lists during the delay | nothing: it doesn't have the message yet | the message (or it is pending behind a gap): it is already stored |
 | What it models | a slow network | a slow node: it has the message but is slow to confirm |
 
@@ -499,3 +499,30 @@ Three findings from the mutations:
 - **The old lock deadlocks with the reorder.** Msg3 (`w=3`) holds the append lock while waiting for S2; S2's link holds Msg3 until Msg4 arrives; Msg4 can't be appended without the lock. This is the trap from section 9 rebuilt by a lock, one more argument for Milestone 4's narrow critical section, and why the class has a `SEPARATE_THREAD` timeout.
 - **A failure should name its cause.** Under the Milestone 6 mutation the scenario first failed with "S2 should end equal to the master", while the cause was a gap the watcher had seen seconds earlier. `PrefixInvariant.violation()` returns the first violation without stopping the watcher, and every failure message of `AcceptanceTest` now ends with it.
 - **Sampling has a window.** In the overtaking variant the gap lasts only as long as one delivery on the release thread (microseconds: Msg3 follows Msg4 on the same thread), so the watcher, sampling every 50 µs, missed it once in five runs. In the random variant gaps last hundreds of milliseconds and it was caught 10/10. The class as a whole always catches it; a single short-gap run is not a proof.
+
+## 11. The HTTP layer and the secondary delay (Milestone 9)
+
+Milestone 9 makes the real services behave like the harness: the master's `POST /messages` honours `w` (ending 7(b)), a delayed secondary really lacks a message during its delay, and the delay varies per message, so the Docker run exercises the hold-back buffer from section 8 too.
+
+### Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| Where `w` is parsed | A pure function `HttpSupport.parseWriteConcern(JsonObject body, int max)`, unit-tested on its own. `MasterNode.appendMsg` keeps its own range check. | Section 1's rules (absent → 1, `null` rejected, `2.5` rejected instead of truncated, range `1..n+1`) are easy to test without a server. Two checks, as section 1 asks: HTTP answers 400, the node protects the harness. |
+| HTTP error mapping | invalid body or `w` → `400`; `IllegalArgumentException` from `appendMsg` → `400`; `ReplicationException` → `502`; anything else → `500` | Section 2's table, plus a safety net: if the HTTP check and the node's check ever disagree, the client still gets 400, not 500. A rejected request stores nothing (the node validates before assigning an id). |
+| Testing the master over HTTP | `MasterApplication.start(port)` returns the `HttpServer`, as `SecondaryApplication` does; `main` only wires. Tests use a `MasterNode` over a lambda `Transport` (fast, slow, failing). | The HTTP mapping gets tested without running secondaries, the same seam the harness uses. |
+| Where the secondary's delay runs | **Before** storing (still outside the lock) | The same meaning as the harness's link delay (section 10): the secondary doesn't have the message until its delay is over, so `GET` during the delay doesn't show it and the master's wait is real. This reverses Iteration 1's "GET mid-delay includes the message", which only existed to make the delay visible. |
+| Delay configuration | `REPLICATION_DELAY_MIN_MS` / `REPLICATION_DELAY_MAX_MS`, a uniform random delay per message. The old `REPLICATION_DELAY_MS` still works and sets both. `min > max` or a negative value fails at startup. | The spec's "5–10 s" is per message. Random per-message delays let messages reach a secondary out of order in Docker, not only in the harness. Keeping the old variable keeps old compose files working. |
+| Randomness inside the node | The node takes a delay source (a `LongSupplier`); constructors `(id, fixedMs)` and `(id, minMs, maxMs)` build one | Tests can inject a fixed or scripted sequence. `Cluster`'s `new SecondaryNode(id, 0)` stays as it is. |
+| Delay vs the master's client timeout | The maximum delay must stay below `SecondaryClient`'s request timeout (60 s) | Otherwise a slow but healthy secondary turns into a failed ack and, for a `w` that needs it, a `502`. |
+| Concurrency on the secondary | `/replicate` keeps running on the cached thread pool (`server.setExecutor(Executors.newCachedThreadPool())`) | Each request sleeps on its own thread. With a single-threaded executor, Msg4 would queue behind Msg3's 5–10 s sleep: acks would be serialized, and the secondary could never receive out of order, so Docker would never exercise section 8. |
+| The two adapter bugs left from Milestone 2 | Fixed in this milestone: a non-object JSON body on `/replicate` gets `400` (not `503`); a delay interrupted before storing gets an error response (`503`) instead of none | With the sleep before storing, an interrupted delay means the message was **never stored**. The master must see a failure, not a hanging request that only its 60 s timeout ends. |
+
+### Consequences to expect in Docker
+
+- **Writes:** `w = 1` and `w = 2` answer immediately (secondary1 has no delay), and `w = 3` answers after secondary2's delay for *that* message, 5–10 s.
+- **Reads can lag behind acks** (section 8). Example:
+  - Msg1 draws a 9 s delay on secondary2, and Msg3 draws 5 s.
+  - secondary2 stores Msg3 first and buffers it (`buffered id=3, waiting for id=1`).
+  - Msg3's `w = 3` is answered after about 5 s, yet `GET` on secondary2 still hides Msg3 until Msg1 arrives.
+- **A `w = 3` with secondary2 stopped** returns `502` early: the failure is detected at once (7(c)) and nothing is rolled back (7(d)).
