@@ -77,17 +77,28 @@ public class AcceptanceTest {
     @RepeatedTest(10)
     void scenarioFromTheSpec() throws Exception {
         cluster = new Cluster(S1, S2);
-        runScenario();
+        runScenario(false);
     }
 
     /* The same scenario with fixed link delays, to replay a run; replace the seed with one from a failure */
     @Test
     void scenarioFromTheSpecWithAFixedSeed() throws Exception {
         cluster = new Cluster(42L, S1, S2);
-        runScenario();
+        runScenario(false);
     }
 
-    private void runScenario() throws Exception {
+    /*
+     * Jitter lets Msg4 overtake Msg3 on S2's link only about half the time; this makes it certain.
+     * S2's link holds Msg3 and Msg4 and delivers them as [Msg4, Msg3], so S2 must buffer Msg4 until Msg3 arrives.
+     * No deadlock: Msg3 (w=3) is written on a background thread, and Msg4, which fills the batch, from the test thread.
+     */
+    @RepeatedTest(5)
+    void scenarioFromTheSpecWithMsg4OvertakingMsg3() throws Exception {
+        cluster = new Cluster(S1, S2);
+        runScenario(true);
+    }
+
+    private void runScenario(boolean msg4OvertakesMsg3) throws Exception {
         cluster.transport().setDelay(Cluster.MASTER_ID, S2, S2_MIN_DELAY_MS, S2_MAX_DELAY_MS);
         /* Watches "never Msg4 without Msg3" during the whole scenario, not only at step 5 */
         invariant = PrefixInvariant.onSecondaries(cluster, this::state, S1, S2);
@@ -99,6 +110,11 @@ public class AcceptanceTest {
         log.info("=== step 2: Msg2, w=2");
         Timed<Message> msg2 = Timed.call(() -> cluster.master().appendMsg("Msg2", 2));
         assertFast("Msg2 (w=2, S1 acks)", msg2);
+
+        if (msg4OvertakesMsg3) {
+            /* The next 2 messages on S2's link are Msg3 and Msg4: hold them, then deliver Msg4 first */
+            cluster.transport().reorderMessages(Cluster.MASTER_ID, S2, 2);
+        }
 
         log.info("=== step 3: Msg3, w=3, on another thread");
         long msg3Sent = System.nanoTime();
@@ -135,6 +151,14 @@ public class AcceptanceTest {
         awaitUntil(() -> cluster.secondary(S2).listMsgs().equals(cluster.master().listMsgs()), CONVERGE,
                 () -> "S2 should end equal to the master; " + state());
 
+        if (msg4OvertakesMsg3) {
+            /* Without this the variant proves nothing: S2 must really have received Msg4 before Msg3.
+               Only their relative order is fixed: Msg1 and Msg2 have their own jitter and may arrive after the batch */
+            List<Long> toS2 = deliveredIds(S2);
+            assertTrue(toS2.indexOf(4L) >= 0 && toS2.indexOf(4L) < toS2.indexOf(3L),
+                    "S2's link must deliver Msg4 before Msg3, deliveries to S2 were " + toS2 + "; " + state());
+        }
+
         invariant.assertNoViolation();
         log.info("=== done: Msg1 {}ms, Msg2 {}ms, Msg3 {}ms, Msg4 {}ms; seed={}",
                 msg1.elapsedMs(), msg2.elapsedMs(), msg3Result.elapsedMs(), msg4.elapsedMs(), cluster.transport().seed());
@@ -150,6 +174,13 @@ public class AcceptanceTest {
                 + ", master=" + texts(cluster.master().listMsgs())
                 + ", S1=" + texts(cluster.secondary(S1).listMsgs()) + " (pending " + cluster.secondary(S1).pendingIds() + ")"
                 + ", S2=" + texts(cluster.secondary(S2).listMsgs()) + " (pending " + cluster.secondary(S2).pendingIds() + ")";
+    }
+
+    private List<Long> deliveredIds(String to) {
+        return cluster.transport().deliveries().stream()
+                .filter(delivery -> delivery.to().equals(to))
+                .map(MockedTransport.Delivery::messageId)
+                .toList();
     }
 
     private static long elapsedMs(long startNanos) {
