@@ -15,6 +15,7 @@ import com.distsys.replicatedlog.master.ReplicationCoordinator;
 import com.distsys.replicatedlog.secondary.SecondaryNode;
 
 import static com.distsys.replicatedlog.harness.Await.awaitUntil;
+import static com.distsys.replicatedlog.harness.Messages.ids;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -160,10 +161,6 @@ public class WriteConcernTest {
                 + ", secondary1=" + ids(cluster.secondary("secondary1").listMsgs())
                 + ", secondary2=" + ids(cluster.secondary("secondary2").listMsgs())
                 + ", deliveries=" + cluster.transport().deliveries();
-    }
-
-    private static List<Long> ids(List<Message> messages) {
-        return messages.stream().map(Message::getId).toList();
     }
 
     private static long elapsedMs(long startNanos) {

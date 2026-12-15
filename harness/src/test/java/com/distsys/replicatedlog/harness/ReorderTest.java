@@ -108,6 +108,6 @@ public class ReorderTest {
     }
 
     private List<String> texts(String secondaryId) {
-        return cluster.secondary(secondaryId).listMsgs().stream().map(Message::getText).toList();
+        return Messages.texts(cluster.secondary(secondaryId).listMsgs());
     }
 }

@@ -13,13 +13,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.LongStream;
 
 import com.distsys.replicatedlog.common.Message;
 
 import static com.distsys.replicatedlog.harness.Await.awaitUntil;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.fail;
+import static com.distsys.replicatedlog.harness.Messages.ids;
+import static com.distsys.replicatedlog.harness.Messages.prefix;
 
 /**
  * Total order under concurrent writes: every node must list the same messages in the same order.
@@ -35,9 +35,13 @@ public class TotalOrderTest {
     private Cluster cluster;
     private final ExecutorService background = Executors.newVirtualThreadPerTaskExecutor();
     private final List<Future<Message>> pendingAppends = new ArrayList<>();
+    private PrefixInvariant invariant;
 
     @AfterEach
     void tearDown() {
+        if (invariant != null) {
+            invariant.close();
+        }
         pendingAppends.forEach(append -> append.cancel(true));
         background.shutdownNow();
         if (cluster != null) {
@@ -75,24 +79,12 @@ public class TotalOrderTest {
     void secondaryNeverShowsAGapWhileWritesArrive() throws Exception {
         int writes = 30;
         cluster = new Cluster("secondary1", "secondary2");
+        invariant = PrefixInvariant.onSecondaries(cluster, this::state, "secondary1", "secondary2");
         startConcurrentWrites(writes, 0, 200);
 
-        long deadline = System.nanoTime() + CONVERGE.toNanos();
-        int samples = 0;
-        while (!allSecondariesHave(writes)) {
-            for (String id : SECONDARIES) {
-                List<Long> seen = ids(cluster.secondary(id).listMsgs());
-                if (!seen.equals(prefix(seen.size()))) {
-                    fail(id + " showed a gap or reordering at sample " + samples + ": " + seen
-                            + " (expected " + prefix(seen.size()) + "); " + state());
-                }
-            }
-            samples++;
-            if (System.nanoTime() > deadline) {
-                fail("secondaries never received all " + writes + " messages; " + state());
-            }
-            Thread.onSpinWait();
-        }
+        awaitUntil(() -> allSecondariesHave(writes), CONVERGE,
+                () -> "secondaries never received all " + writes + " messages; " + state());
+        invariant.assertNoViolation();
 
         awaitAppendsAnswered();
         for (String id : SECONDARIES) {
@@ -146,13 +138,5 @@ public class TotalOrderTest {
                 + " (pending " + cluster.secondary("secondary1").pendingIds() + ")"
                 + ", secondary2=" + ids(cluster.secondary("secondary2").listMsgs())
                 + " (pending " + cluster.secondary("secondary2").pendingIds() + ")";
-    }
-
-    private static List<Long> prefix(int k) {
-        return LongStream.rangeClosed(1, k).boxed().toList();
-    }
-
-    private static List<Long> ids(List<Message> messages) {
-        return messages.stream().map(Message::getId).toList();
     }
 }
