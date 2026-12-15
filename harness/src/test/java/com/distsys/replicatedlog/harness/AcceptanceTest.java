@@ -173,7 +173,9 @@ public class AcceptanceTest {
         return "seed=" + cluster.transport().seed()
                 + ", master=" + texts(cluster.master().listMsgs())
                 + ", S1=" + texts(cluster.secondary(S1).listMsgs()) + " (pending " + cluster.secondary(S1).pendingIds() + ")"
-                + ", S2=" + texts(cluster.secondary(S2).listMsgs()) + " (pending " + cluster.secondary(S2).pendingIds() + ")";
+                + ", S2=" + texts(cluster.secondary(S2).listMsgs()) + " (pending " + cluster.secondary(S2).pendingIds() + ")"
+                /* The invariant reports only at the end; surface an earlier violation in every other failure */
+                + (invariant == null ? "" : invariant.violation().map(v -> "; PREFIX INVARIANT BROKEN EARLIER: " + v).orElse(""));
     }
 
     private List<Long> deliveredIds(String to) {

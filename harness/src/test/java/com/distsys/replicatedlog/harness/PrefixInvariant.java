@@ -3,6 +3,7 @@ package com.distsys.replicatedlog.harness;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -83,6 +84,14 @@ final class PrefixInvariant implements AutoCloseable {
     /** True once a sample broke the invariant; sampling stops at that point */
     boolean hasViolation() {
         return violation.get() != null;
+    }
+
+    /**
+     * The first violation so far, if any, without stopping the sampler. For failure messages of other
+     * asserts: a scenario often fails "S2 never converged" first, while the cause is a gap seen earlier.
+     */
+    Optional<String> violation() {
+        return Optional.ofNullable(violation.get());
     }
 
     /**
