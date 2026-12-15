@@ -187,6 +187,8 @@ Goal: encode the spec's acceptance scenario as an automated test.
 
 Setup: M + S1 (no delay) + S2 (delay 5-10 s; use shorter delays in the test, for example 1-2 s, so the suite stays fast).
 
+> **Decided** (see [docs/iteration-2-design.md](docs/iteration-2-design.md), section 10): S2 is slowed by a **link** delay (1000–1500 ms jitter), node delays stay 0; "quick" means under 500 ms; Msg3 "still waiting" is checked once S1 lists Msg3; one scenario method with `@RepeatedTest(10)`; a background watcher checks "never Msg4 without Msg3" throughout; an extra `reorderMessages` variant makes Msg4 overtake Msg3 on purpose.
+
 1. `appendMsg(Msg1, w=1)` → returns quickly.
 2. `appendMsg(Msg2, w=2)` → returns after S1.
 3. `appendMsg(Msg3, w=3)` **on another thread** → still waiting because of S2.

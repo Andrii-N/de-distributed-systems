@@ -376,3 +376,49 @@ The trace also shows why **ack on receipt** matters for the release: m2 is buffe
 | No lock around hold / "batch full?" | `concurrentSendsFillTheBatchExactlyOnce`, 3 of 3 runs (a race, so not guaranteed) |
 | Release as separate async deliveries, one per message | Every run, but a different set of tests each time: the order becomes luck, which is exactly why the release is one task |
 | Secondary ordering off (Milestone 6 reverted to arrival-order append) | All 3 `ReorderTest` tests: `secondary1 ... lists [m2, m1]` |
+
+## 10. The acceptance scenario in the harness (Milestone 8)
+
+The spec's acceptance scenario as one automated test: M + S1 (no delay) + S2 (delay 5–10 s). Msg1 `w=1`, Msg2 `w=2`, Msg3 `w=3` waits for S2, Msg4 `w=1` must not be blocked by Msg3, S2 shows `[Msg1, (Msg2), (Msg3)]` and never Msg4 without Msg3, and in the end every node is equal.
+
+### Two kinds of delay: link and node
+
+The system has two ways to make a secondary slow. They are not the same thing:
+
+| | Link delay | Node delay (`replicationDelayMs`) |
+|---|---|---|
+| Configured by | `MockedTransport.setDelay(from, to, …)` | `SecondaryNode` constructor; `REPLICATION_DELAY_MS` in Docker |
+| Exists in | the harness only | both; it is the **only** delay in Docker, where `HttpTransport` sends at once |
+| Runs | **before** delivery: the message waits in the transport | **after** storing (until Milestone 9), before `receiveMessage` returns |
+| What the secondary lists during the delay | nothing: it doesn't have the message yet | the message (or it is pending behind a gap): it is already stored |
+| What it models | a slow network | a slow node: it has the message but is slow to confirm |
+
+Timeline of Msg3 (`w = 3`) with a 1 s delay on S2:
+- **Link delay:** S1 acks at once; Msg3 waits in the transport for 1 s, during which S2 doesn't list it; then S2 stores and acks, and `appendMsg` returns. This matches the spec's `(Msg3)`: "may not be there yet".
+- **Node delay after storing:** S2 stores Msg3 at once and lists it; it sleeps 1 s before acking; then `appendMsg` returns. The write still waits, but S2 shows Msg3 the whole time, so the situation in the spec never happens.
+
+Both delays add up (ack time = link + node), and a node delay also accumulates inside a reorder batch, because the release delivers the batch sequentially on one thread (section 9).
+
+**Neither is Iteration 1 leftovers.** The link delay simulates S2's slowness in the harness. The node delay simulates it in Docker. Milestone 9 moves the node's sleep **before** storing and makes it a per-message random range, so that afterwards both delays mean the same thing: S2 doesn't have the message until its delay is over.
+
+### Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| Where S2's delay comes from | A **link** delay on `master → secondary2`; every node's own delay stays 0 (as `Cluster` builds them) | Only a delay before delivery makes S2 really lack Msg3 while the write waits (above). One delay keeps the timing easy to reason about. |
+| Fixed delay or jitter | Jitter, **1000–1500 ms** | The spec's "5–10 s" varies per message. With jitter Msg4 can overtake Msg3 on S2's link, so the prefix check meets real reordering. Scaled down so 10 repetitions stay around 20 s. |
+| What "returns quickly" means | Under **500 ms**, half of S2's minimum delay; one constant | Far enough from 1000 ms that a busy machine doesn't fail it, close enough that "waited for S2" can't pass by accident. |
+| What "still waiting" means | Msg3's write is not done at a moment when S1 provably lists Msg3 (`awaitUntil`) and S2's delay hasn't passed | "Not done after X ms" alone could just mean slow. Anchored on S1, it means "waiting for S2". |
+| Ids of Msg3 and Msg4 | Before Msg4, `awaitUntil` the master holds 3 messages | Msg3 is appended on another thread; without this Msg4 could take id 3, and the rest of the test would check a different scenario. |
+| One test or several | **One scenario method**, steps marked in comments, plus helpers | Each step depends on the state the previous one left; splitting would rebuild that state in every test. |
+| "Never Msg4 without Msg3" | An invariant sampled during the **whole** scenario (a background watcher, shared with `TotalOrderTest`), plus the single prefix check at step 5 | One sample at one instant proves little; a node that shows a gap briefly must fail too (section 8). |
+| Seed | Random per repetition, printed in every failure message; one fixed-seed variant | A failure must be replayable, as in `TotalOrderTest`. |
+| Making "Msg4 overtakes Msg3" certain | An extra variant with `reorderMessages(master, secondary2, 2)` just before Msg3 | Jitter makes the overtake happen only about half the time. Msg3's write is on a background thread and Msg4 is sent from the test thread, so the batch fills without the deadlock from section 9. |
+| Stability | `@RepeatedTest(10)`, class-level `@Timeout` with `SEPARATE_THREAD` | The milestone's "Done when"; the timeout keeps a regression from hanging the build. |
+
+### Consequences for the assertions
+
+- **S1 after Msg4 needs `awaitUntil`.** Msg4 is `w = 1`, so `appendMsg` returns before S1 has it. Only the master can be asserted directly.
+- **S2 after Msg3 returns needs `awaitUntil` too.** With ack on receipt (section 8), Msg3's `w = 3` OK means S2 *stored* Msg3, not that it lists it: if jitter delays Msg2 on S2's link, Msg3 is stored but hidden behind the gap. Reads can lag behind acks.
+- **Time only the `appendMsg` call**, never an `awaitUntil` around it.
+- **Assert on texts** (`Msg1`…`Msg4`), not only ids, so a wrong id assignment shows up.
