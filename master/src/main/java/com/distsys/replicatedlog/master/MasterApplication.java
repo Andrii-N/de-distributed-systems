@@ -14,17 +14,19 @@ import org.slf4j.LoggerFactory;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.distsys.replicatedlog.common.HttpSupport;
 import com.distsys.replicatedlog.common.Message;
 import com.distsys.replicatedlog.common.ReplicationException;
 
 /**
- * Master node of the replicated log.
+ * Master node of the replicated log: the HTTP adapter around {@link MasterNode}.
  *
  * Exposes:
- *  - POST /messages : appends a message locally, replicates it to every
- *                     secondary and only responds once all secondaries ack.
+ *  - POST /messages : {"message": "...", "w": 2}. Appends the message, replicates it to every secondary, and
+ *                     responds once w nodes (master included) hold it; a missing w means 1 (design doc, sections 1, 2, 11).
+ *                     201 with the stored message, 400 for an invalid body or w, 502 when w can't be reached.
  *  - GET  /messages : returns every message in the master's log.
  */
 public final class MasterApplication {
@@ -32,7 +34,7 @@ public final class MasterApplication {
     private static final Logger log = LoggerFactory.getLogger(MasterApplication.class);
 
     private final MasterNode masterNode;
-    
+
     public MasterApplication(MasterNode masterNode) {
         this.masterNode = masterNode;
     }
@@ -51,18 +53,24 @@ public final class MasterApplication {
 
         HttpTransport httpTransport = new HttpTransport(secondaries, executor);
         ReplicationCoordinator coordinator = new ReplicationCoordinator(httpTransport, nodeId, List.copyOf(secondaries.keySet()));
-        MasterNode masterNode = new MasterNode(coordinator);
-        MasterApplication masterApplication = new MasterApplication(masterNode);
-        int port = HttpSupport.readPort("8080"); 
-        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        MasterApplication masterApplication = new MasterApplication(new MasterNode(coordinator));
 
-        server.createContext("/messages", masterApplication::handleMessages);
-        
-        /* HTTP requests can run on different threads at once */
+        HttpServer server = masterApplication.start(HttpSupport.readPort("8080"));
+        log.info("Master {} listening on port {}, secondaries {}", nodeId, server.getAddress().getPort(), secondaryUrls);
+    }
+
+    /**
+     * Starts serving on the given port (0 picks a free one) and returns the server, so tests can read the port and stop it
+     */
+    public HttpServer start(int port) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        server.createContext("/messages", this::handleMessages);
+
+        /* HTTP requests can run on different threads at once: a w=3 POST waiting for a slow secondary
+           must not hold up a w=1 POST or a GET */
         server.setExecutor(Executors.newCachedThreadPool());
         server.start();
-
-        log.info("Master {} listening on port {}, secondaries {}", nodeId, server.getAddress().getPort(), secondaryUrls);
+        return server;
     }
 
     private void handleMessages(HttpExchange exchange) throws IOException {
@@ -73,39 +81,45 @@ public final class MasterApplication {
         }
     }
 
-
     private void handlePost(HttpExchange exchange) throws IOException {
-        log.info("Received POST /messages");
         String body = HttpSupport.readRequestBody(exchange);
-        String bodyText;
+        String text;
+        int w;
         try {
-            
-            bodyText = HttpSupport.parseBody(body).get("message").getAsString();
+            JsonObject json = HttpSupport.parseBody(body);
+            text = json.get("message").getAsString();
+            w = HttpSupport.parseWriteConcern(json, masterNode.maxWriteConcern());
         }
-         catch(IllegalArgumentException | JsonParseException e) {
+        catch (IllegalArgumentException | JsonParseException e) {
+            log.info("POST /messages rejected: {}", e.getMessage());
             HttpSupport.sendPlainText(exchange, 400, "Invalid request body: " + e.getMessage());
             return;
         }
-        
+        log.info("Received POST /messages (w={})", w);
+
         Message message;
         try {
-            /* Waits for every secondary, as in Iteration 1, until Milestone 9 reads w from the request (design doc, section 7b) */
-            message = masterNode.appendMsg(bodyText, masterNode.maxWriteConcern());
+            message = masterNode.appendMsg(text, w);
+        }
+        catch (IllegalArgumentException e) {
+            /* Safety net: the node validates w too; if the two checks ever disagree, it is still the client's input */
+            log.info("POST /messages rejected by the node: {}", e.getMessage());
+            HttpSupport.sendPlainText(exchange, 400, "Invalid request: " + e.getMessage());
+            return;
         }
         catch (ReplicationException e) {
-            log.error("Replication failed for POST /messages", e);
+            /* Not rolled back: the message stays on the master and on any secondary that got it (design doc, 7d) */
+            log.error("Replication failed for POST /messages (w={})", w, e);
             HttpSupport.sendPlainText(exchange, 502, "Replication failed: " + e.getMessage());
             return;
         }
-        catch(RuntimeException e) {
+        catch (RuntimeException e) {
             log.error("Unexpected error while handling POST /messages", e);
             HttpSupport.sendPlainText(exchange, 500, "Unexpected error");
             return;
         }
 
-        log.info("POST /message for id = {} completed (all secondaries acked)", message.getId());
-        
-        /* Acknowledgement send*/
+        log.info("POST /messages id={} completed: {} node(s) hold it", message.getId(), w);
         HttpSupport.sendJson(exchange, 201, message.toJson().toString());
     }
 
