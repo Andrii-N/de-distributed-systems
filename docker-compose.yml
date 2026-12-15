@@ -30,4 +30,6 @@ services:
     environment:
       PORT: "8080"
       NODE_ID: "secondary2"
-      REPLICATION_DELAY_MS: "5000"
+      # Random per message, so messages can reach secondary2 out of order (design doc, section 11)
+      REPLICATION_DELAY_MIN_MS: "5000"
+      REPLICATION_DELAY_MAX_MS: "10000"
