@@ -5,6 +5,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import com.distsys.replicatedlog.common.Message;
 import com.sun.net.httpserver.HttpServer;
@@ -49,17 +51,26 @@ public class SecondaryApplicationTest {
         assertEquals("second", messages.get(1).getAsJsonObject().get("text").getAsString());
     }
 
+    /*
+     * Milestone 9 (design doc section 11): the ack waits for the delay, and GET during the delay doesn't show
+     * the message yet, because the secondary sleeps before storing. Iteration 1 showed it mid-delay.
+     */
     @Test
-    void replicateBlocksForConfiguredDelay() throws IOException, InterruptedException {
-        long delayMs = 3000;
+    void replicateAcksAfterTheDelayAndGetDoesNotShowTheMessageMeanwhile() throws Exception {
+        long delayMs = 1000;
         server = new SecondaryApplication(new SecondaryNode("secondary1", delayMs)).start(0);
         int port = server.getAddress().getPort();
 
         long start = System.currentTimeMillis();
-        replicate(port, new Message(1, "slow", 1234L));
-        long elapsed = System.currentTimeMillis() - start;
+        CompletableFuture<HttpResponse<String>> ack = client.sendAsync(replicateRequest(port, new Message(1, "slow", 1234L)),
+                HttpResponse.BodyHandlers.ofString());
+        Thread.sleep(delayMs / 3);
 
-        assertTrue(elapsed >= delayMs, "expected at least " + delayMs + "ms, took " + elapsed + "ms");
+        assertEquals(0, getMessages(port).size(), "GET during the delay must not show the message");
+        assertEquals(200, ack.get(5, TimeUnit.SECONDS).statusCode());
+        long elapsed = System.currentTimeMillis() - start;
+        assertTrue(elapsed >= delayMs, "the ack should come after the delay, took " + elapsed + "ms");
+        assertEquals(1, getMessages(port).size(), "once acked, the message is listed");
     }
 
     @Test
@@ -107,13 +118,21 @@ public class SecondaryApplicationTest {
         return client.send(builder.uri(URI.create("http://localhost:" + port + path)).build(), HttpResponse.BodyHandlers.ofString());
     }
 
-    private void replicate(int port, Message message) throws IOException, InterruptedException {
-        HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/replicate"))
+    private HttpRequest replicateRequest(int port, Message message) {
+        return HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/replicate"))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(message.toJson().toString()))
             .build();
+    }
 
-        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+    private JsonArray getMessages(int port) throws IOException, InterruptedException {
+        HttpResponse<String> response = send(port, "/messages", HttpRequest.newBuilder().GET());
+        assertEquals(200, response.statusCode());
+        return JsonParser.parseString(response.body()).getAsJsonArray();
+    }
+
+    private void replicate(int port, Message message) throws IOException, InterruptedException {
+        HttpResponse<String> response = client.send(replicateRequest(port, message), HttpResponse.BodyHandlers.ofString());
         JsonObject responseJson = JsonParser.parseString(response.body()).getAsJsonObject();
         assertEquals(200, response.statusCode());
         assertEquals(message.getText(), responseJson.get("text").getAsString());

@@ -22,9 +22,10 @@ import com.distsys.replicatedlog.common.MessageStore;
  * On receive, under the lock: (1) id below nextExpected or already pending: duplicate, ignore;
  * (2) otherwise put it in pending; (3) while pending holds nextExpected, move it to visible and advance.
  * One lock, because those steps read and write all three pieces of state together; a thread-safe list
- * alone can't make the combination atomic. The simulated delay runs outside the lock.
+ * alone can't make the combination atomic. The simulated delay runs outside the lock, before storing.
  *
  * Acks on receipt: the caller acks once receiveMessage returns, whatever the outcome, duplicates included.
+ * By then the message is stored (visible or pending), never before.
  */
 public class SecondaryNode {
 
@@ -81,16 +82,22 @@ public class SecondaryNode {
         }
     }
 
+    /**
+     * Waits the replication delay, then stores the message, then returns, which is the ack.
+     * The delay runs BEFORE storing (design doc section 11), like the harness's link delay: during it this
+     * node really lacks the message, so GET doesn't show it and the master's wait is real.
+     * If the delay is interrupted, nothing is stored and a RuntimeException is thrown, so the caller must not ack.
+     */
     public ReceiveOutcome receiveMessage(Message message) {
-        Receipt receipt = store(message);
-        logReceipt(message.getId(), receipt);
-
-        /* Delay after storing, prior to ack - so GET mid-delay already reflects the message.
-           Outside the lock: a slow ack must not block other arrivals or readers */
+        /* Outside the lock: concurrent deliveries sleep in parallel, so with per-message delays they can
+           be stored out of order, which the hold-back buffer then sorts out */
         if (replicationDelayMs > 0) {
-            log.debug("{} simulating delay of {}ms before acking id={}", nodeId, replicationDelayMs, message.getId());
+            log.debug("{} simulating delay of {}ms before storing id={}", nodeId, replicationDelayMs, message.getId());
         }
         sleep(replicationDelayMs);
+
+        Receipt receipt = store(message);
+        logReceipt(message.getId(), receipt);
         return receipt.outcome();
     }
 

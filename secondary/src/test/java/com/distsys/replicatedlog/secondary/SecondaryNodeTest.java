@@ -68,23 +68,33 @@ public class SecondaryNodeTest {
     }
 
     /**
-     * Iteration 1 behaviour: append first, then sleep. Roadmap Milestone 9 flips this on purpose,
-     * and this test should then be rewritten to assert the message is NOT visible during the delay.
+     * Milestone 9 (design doc section 11): the delay runs BEFORE storing, like the harness's link delay,
+     * so a delayed secondary really lacks the message, not even pending, until its delay is over.
+     * Iteration 1 stored first and then slept, so a GET mid-delay already showed the message.
      */
     @Test
-    void messageIsVisibleWhileDelayIsStillRunning() throws Exception {
+    void messageIsNotStoredUntilTheDelayIsOver() throws Exception {
         SecondaryNode node = new SecondaryNode("secondary1", 1000);
 
-        CompletableFuture<Void> receive = CompletableFuture.runAsync(() -> node.receiveMessage(new Message(1, "slow", 1L)));
+        CompletableFuture<ReceiveOutcome> receive = CompletableFuture.supplyAsync(() -> node.receiveMessage(new Message(1, "slow", 1L)));
+        Thread.sleep(300);
 
-        long deadline = System.currentTimeMillis() + 500;
-        while (node.listMsgs().isEmpty() && System.currentTimeMillis() < deadline) {
-            Thread.sleep(10);
-        }
+        assertFalse(receive.isDone(), "receive should still be in its delay");
+        assertTrue(node.listMsgs().isEmpty(), "the message must not be visible during the delay");
+        assertTrue(node.pendingIds().isEmpty(), "the message must not even be stored during the delay");
 
-        assertEquals(1, node.listMsgs().size());
-        assertFalse(receive.isDone(), "receive should still be sleeping when the message becomes visible");
-        receive.get(5, TimeUnit.SECONDS);
+        assertEquals(APPLIED, receive.get(5, TimeUnit.SECONDS));
+        assertEquals(List.of(1L), ids(node), "stored once the delay is over, before receive returns (the ack)");
+    }
+
+    /* Ack on receipt still holds: when receiveMessage returns, the message is stored */
+    @Test
+    void messageIsStoredWhenReceiveReturns() {
+        SecondaryNode node = new SecondaryNode("secondary1", 100);
+
+        node.receiveMessage(new Message(1, "m1", 1L));
+
+        assertEquals(List.of(1L), ids(node));
     }
 
     @Test
@@ -111,6 +121,9 @@ public class SecondaryNodeTest {
         assertInstanceOf(RuntimeException.class, thrown.get());
         assertInstanceOf(InterruptedException.class, thrown.get().getCause());
         assertTrue(interruptFlagAfter.get(), "interrupt flag must be restored");
+        /* The delay runs before storing: an interrupted receive stored nothing, so it must not be acked */
+        assertTrue(node.listMsgs().isEmpty(), "an interrupted receive must not store the message");
+        assertTrue(node.pendingIds().isEmpty(), "an interrupted receive must not buffer the message");
     }
 
     // ---- total order: only the unbroken prefix 1..k is visible (Milestone 6) ----
