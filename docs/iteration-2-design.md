@@ -422,3 +422,80 @@ Both delays add up (ack time = link + node), and a node delay also accumulates i
 - **S2 after Msg3 returns needs `awaitUntil` too.** With ack on receipt (section 8), Msg3's `w = 3` OK means S2 *stored* Msg3, not that it lists it: if jitter delays Msg2 on S2's link, Msg3 is stored but hidden behind the gap. Reads can lag behind acks.
 - **Time only the `appendMsg` call**, never an `awaitUntil` around it.
 - **Assert on texts** (`Msg1`…`Msg4`), not only ids, so a wrong id assignment shows up.
+
+### Done in Milestone 8
+
+**Where it lives.** `AcceptanceTest` (harness) runs one scenario method, `runScenario(msg4OvertakesMsg3)`, in three variants: `@RepeatedTest(10)` with a random seed, one with the fixed seed 42, and `@RepeatedTest(5)` where `reorderMessages(master, secondary2, 2)` makes Msg4 overtake Msg3 for certain. Shared helpers: `PrefixInvariant` (a background watcher, also used by `TotalOrderTest`), `Timed` (times exactly one call) and `Messages` (`ids`, `texts`, `prefix`).
+
+**Spec step → assertion:**
+
+| Spec | Assertion |
+|---|---|
+| Msg1 `w=1` returns quickly | `Timed` `appendMsg("Msg1", 1)` < 500 ms |
+| Msg2 `w=2` returns after S1 | `appendMsg("Msg2", 2)` < 500 ms (S1 has no delay) |
+| Msg3 `w=3` waits for S2 | on a background thread; once the master holds 3 messages and S1 lists Msg3 (and less than S2's minimum delay has passed), the write is **not done** |
+| Msg4 `w=1` is not blocked by Msg3 | `appendMsg("Msg4", 1)` < 500 ms, and Msg3 is **still not done** afterwards |
+| S2 shows `[Msg1, (Msg2), (Msg3)]` | S2's texts equal the first k of `[Msg1…Msg4]` and don't contain Msg4 |
+| M and S1 show `[Msg1…Msg4]` | master asserted directly (texts and ids `[1..4]`); S1 with `awaitUntil` (Msg4 was `w=1`) |
+| Eventual consistency | Msg3 returns after ≥ 1000 ms; `awaitUntil` S2 equals the master |
+| Never Msg4 without Msg3 | `PrefixInvariant` on S1 and S2 for the whole scenario; `assertNoViolation()` at the end |
+
+**A run, seed 42.** The fixed-seed run happens to show both "consequences for the assertions" above at once: jitter alone lets Msg4 overtake Msg3 on S2's link, and Msg3's `w = 3` OK arrives while S2 still *hides* Msg3 behind the missing Msg2 (ack on receipt):
+
+```
+=== step 3: Msg3, w=3, on another thread
+id=3 w=3 dispatching to [secondary1, secondary2], waiting for 2 ack(s)
+id=3 ack 1/2 from secondary1 (+3ms)
+=== step 4: Msg4, w=1, while Msg3 is in flight
+id=4 w=1 dispatching to [secondary1, secondary2], waiting for 0 ack(s)
+id=4 has 0 required ack(s), responding after 0ms
+...
+master -> secondary2: delivering message id=1 (link delay 1235ms)
+secondary2 applied id=1 (visible up to 1)
+master -> secondary2: delivering message id=4 (link delay 1253ms)
+secondary2 buffered id=4, waiting for id=2 (pending [4])
+master -> secondary2: delivering message id=3 (link delay 1410ms)
+secondary2 buffered id=3, waiting for id=2 (pending [3, 4])
+id=3 ack 2/2 from secondary2 (+1414ms)
+id=3 has 2 required ack(s), responding after 1414ms      <- w=3 answered, S2 still lists only [Msg1]
+master -> secondary2: delivering message id=2 (link delay 1430ms)
+secondary2 applied id=2 (visible up to 4)
+=== done: Msg1 12ms, Msg2 2ms, Msg3 1418ms, Msg4 1ms; seed=42
+```
+
+**The overtaking variant**, where the order is forced instead of left to jitter:
+
+```
+=== step 3: Msg3, w=3, on another thread
+master -> secondary2: holding id=3 (1/2 for reorder)
+=== step 4: Msg4, w=1, while Msg3 is in flight
+master -> secondary2: holding id=4 (2/2 for reorder)
+...
+master -> secondary2: releasing reordered batch [4, 3]
+secondary2 buffered id=4, waiting for id=3 (pending [4])
+secondary2 applied id=3 (visible up to 4)
+id=3 has 2 required ack(s), responding after 1499ms
+```
+
+Its delivery check is "Msg4 before Msg3 in S2's deliveries", not "the last two are `[4, 3]`": Msg1 and Msg2 have their own jitter and can arrive after the batch (seen: `[2, 4, 3, 1]`).
+
+**Timings** (16 scenario runs per pass): Msg1 0–23 ms, Msg2 1–7 ms, Msg4 0–6 ms, Msg3 1038–1500 ms (S2's jitter).
+
+**JVM warm-up.** Without a warm-up, Msg1 of the *first* repetition took 308 and 416 ms, close to the 500 ms limit: the first write in a fresh JVM pays for class loading, the first virtual threads and logging setup. A `@BeforeAll` write on a throwaway cluster brought it to 13–23 ms. Timing asserts should measure the system, not JVM startup.
+
+**Stability.** The full harness suite ran 3 times in a row with `-Dsurefire.rerunFailingTestsCount=0`: 92 tests, 0 failures each time, about 42 s per run, of which `AcceptanceTest` takes about 23 s (16 scenarios of roughly 1.2–1.5 s each).
+
+**Mutations** (each applied, run against all 16 scenario runs, reverted):
+
+| Mutation | Failed | Where |
+|---|---|---|
+| Milestone 4 reverted: `replicate` inside the append lock | 16/16 | step 4, "Msg4 must not be blocked by Msg3" (took ≈ S2's delay); the overtaking variant **deadlocks** and hits the 20 s timeout |
+| The coordinator waits for all secondaries (ignores `w`) | 16/16 | step 1, "Msg1 (w=1) should return within 500ms" |
+| The coordinator waits for none | 16/16 | step 3, "Msg3 (w=3) must still wait for S2" |
+| Milestone 6 off: secondary appends in arrival order | 16/16 | step 7 convergence, reported with its cause: "PREFIX INVARIANT BROKEN EARLIER: secondary2 showed [4]" |
+| `listMsgs()` also shows pending messages | 15/16 | the prefix watcher, e.g. "secondary2 showed [1, 2, 4]" |
+
+Three findings from the mutations:
+- **The old lock deadlocks with the reorder.** Msg3 (`w=3`) holds the append lock while waiting for S2; S2's link holds Msg3 until Msg4 arrives; Msg4 can't be appended without the lock. This is the trap from section 9 rebuilt by a lock, one more argument for Milestone 4's narrow critical section, and why the class has a `SEPARATE_THREAD` timeout.
+- **A failure should name its cause.** Under the Milestone 6 mutation the scenario first failed with "S2 should end equal to the master", while the cause was a gap the watcher had seen seconds earlier. `PrefixInvariant.violation()` returns the first violation without stopping the watcher, and every failure message of `AcceptanceTest` now ends with it.
+- **Sampling has a window.** In the overtaking variant the gap lasts only as long as one delivery on the release thread (microseconds: Msg3 follows Msg4 on the same thread), so the watcher, sampling every 50 µs, missed it once in five runs. In the random variant gaps last hundreds of milliseconds and it was caught 10/10. The class as a whole always catches it; a single short-gap run is not a proof.

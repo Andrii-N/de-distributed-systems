@@ -199,6 +199,8 @@ Setup: M + S1 (no delay) + S2 (delay 5-10 s; use shorter delays in the test, for
 
 - Done when: the test is green and stable over 10 repeated runs (look up `@RepeatedTest`).
 
+> **Done** (see design doc section 10, "Done in Milestone 8"): `AcceptanceTest` (10 random + 1 fixed-seed + 5 forced-overtake runs) green over 3 full-suite runs without reruns; all 5 mutations caught, one of them as a deadlock.
+
 ## Milestone 9: HTTP layer and secondary delay (1-2 hours)
 
 Goal: the real services speak the new API.
