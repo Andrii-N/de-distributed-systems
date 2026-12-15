@@ -142,11 +142,35 @@ public final class HttpSupport {
         return port;
     }
 
-    public static long readDelayMs(String rawDelayMs) {
-        String raw = System.getenv().getOrDefault("REPLICATION_DELAY_MS", rawDelayMs);
-        
-        return parseDelay(raw);
+    /**
+     * The replication delay from the environment (design doc, section 11): REPLICATION_DELAY_MIN_MS and
+     * REPLICATION_DELAY_MAX_MS for a random per-message range, or REPLICATION_DELAY_MS for a fixed delay
+     * (the Iteration 1 variable, still supported). Neither set: {@code defaultFixedMs}.
+     */
+    public static DelayRange readDelayRange(String defaultFixedMs) {
+        Map<String, String> env = System.getenv();
+        return parseDelayRange(env.get("REPLICATION_DELAY_MIN_MS"), env.get("REPLICATION_DELAY_MAX_MS"),
+                env.get("REPLICATION_DELAY_MS"), defaultFixedMs);
     }
+
+    /**
+     * Pure part of {@link #readDelayRange}; a null argument means "not set".
+     * Min and max go together; mixing them with the fixed variable is ambiguous and rejected.
+     */
+    public static DelayRange parseDelayRange(String rawMin, String rawMax, String rawFixed, String defaultFixedMs) {
+        boolean rangeSet = rawMin != null || rawMax != null;
+        if (rangeSet && rawFixed != null) {
+            throw new IllegalArgumentException("Set either REPLICATION_DELAY_MS or REPLICATION_DELAY_MIN_MS/MAX_MS, not both");
+        }
+        if (rangeSet) {
+            if (rawMin == null || rawMax == null) {
+                throw new IllegalArgumentException("REPLICATION_DELAY_MIN_MS and REPLICATION_DELAY_MAX_MS must be set together");
+            }
+            return new DelayRange(parseDelay(rawMin.trim()), parseDelay(rawMax.trim()));
+        }
+        return DelayRange.fixed(parseDelay((rawFixed != null ? rawFixed : defaultFixedMs).trim()));
+    }
+
 
     public static long parseDelay(String raw) {
         long delayMs;

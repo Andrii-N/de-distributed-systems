@@ -104,7 +104,11 @@ public class SecondaryApplicationTest {
                 "not json",
                 "{\"text\":\"hi\",\"timestamp\":1}",
                 "{\"id\":\"1\",\"text\":\"hi\",\"timestamp\":1}",
-                "{\"id\":0,\"text\":\"hi\",\"timestamp\":1}"}) {
+                "{\"id\":0,\"text\":\"hi\",\"timestamp\":1}",
+                /* Valid JSON but not an object: used to end up as 503 (bug from Milestone 2, fixed in 9.6) */
+                "[1,2]",
+                "\"text\"",
+                "42"}) {
             HttpResponse<String> response = send(port, "/replicate", HttpRequest.newBuilder()
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(body)));
@@ -112,6 +116,29 @@ public class SecondaryApplicationTest {
         }
 
         assertTrue(node.listMsgs().isEmpty());
+    }
+
+    /*
+     * A receive that fails, e.g. an interrupted delay, stored nothing (the delay runs before storing), so the
+     * secondary must answer with an error instead of no response at all (bug from Milestone 2, fixed in 9.6)
+     */
+    @Test
+    void failedReceiveIsAnsweredWith503AndNotAcked() throws Exception {
+        SecondaryNode failing = new SecondaryNode("secondary1", 0) {
+            @Override
+            public ReceiveOutcome receiveMessage(Message message) {
+                throw new RuntimeException("Interrupted while simulating replication delay");
+            }
+        };
+        server = new SecondaryApplication(failing).start(0);
+        int port = server.getAddress().getPort();
+
+        HttpResponse<String> response = client.send(replicateRequest(port, new Message(1, "m", 1L)),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(503, response.statusCode(), response.body());
+        assertTrue(response.body().contains("not stored"), response.body());
+        assertEquals(0, getMessages(port).size());
     }
 
     private HttpResponse<String> send(int port, String path, HttpRequest.Builder builder) throws IOException, InterruptedException {

@@ -127,4 +127,53 @@ public class HttpSupportTest {
     private static JsonObject body(String json) {
         return JsonParser.parseString(json).getAsJsonObject();
     }
+
+    /* ---- delay configuration (Milestone 9, design doc section 11) ---- */
+
+    @Test
+    void delayRangeDefaultsToTheFixedDefaultWhenNothingIsSet() {
+        assertEquals(DelayRange.fixed(5000), HttpSupport.parseDelayRange(null, null, null, "5000"));
+    }
+
+    @Test
+    void delayRangeReadsTheIteration1FixedVariable() {
+        DelayRange delay = HttpSupport.parseDelayRange(null, null, "250", "5000");
+
+        assertEquals(DelayRange.fixed(250), delay);
+        assertTrue(delay.isFixed());
+    }
+
+    @Test
+    void delayRangeReadsMinAndMax() {
+        DelayRange delay = HttpSupport.parseDelayRange("5000", " 10000 ", null, "0");
+
+        assertEquals(new DelayRange(5000, 10000), delay);
+        assertEquals("5000..10000ms", delay.toString());
+    }
+
+    @Test
+    void delayRangeRejectsHalfARange() {
+        assertThrows(IllegalArgumentException.class, () -> HttpSupport.parseDelayRange("5000", null, null, "0"));
+        assertThrows(IllegalArgumentException.class, () -> HttpSupport.parseDelayRange(null, "10000", null, "0"));
+    }
+
+    @Test
+    void delayRangeRejectsMixingFixedAndRange() {
+        assertThrows(IllegalArgumentException.class, () -> HttpSupport.parseDelayRange("1", "2", "3", "0"));
+    }
+
+    @Test
+    void delayRangeRejectsInvalidValues() {
+        assertThrows(IllegalArgumentException.class, () -> HttpSupport.parseDelayRange("10000", "5000", null, "0"), "min > max");
+        assertThrows(IllegalArgumentException.class, () -> HttpSupport.parseDelayRange("-1", "5", null, "0"), "negative");
+        assertThrows(IllegalArgumentException.class, () -> HttpSupport.parseDelayRange("a", "5", null, "0"), "not a number");
+        assertThrows(IllegalArgumentException.class, () -> HttpSupport.parseDelayRange(null, null, "-5", "0"), "negative fixed");
+    }
+
+    @Test
+    void delayRangeRecordValidatesItself() {
+        assertThrows(IllegalArgumentException.class, () -> new DelayRange(-1, 5));
+        assertThrows(IllegalArgumentException.class, () -> new DelayRange(10, 5));
+        assertEquals("0ms", DelayRange.fixed(0).toString());
+    }
 }

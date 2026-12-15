@@ -11,8 +11,10 @@ import org.slf4j.LoggerFactory;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
+import com.distsys.replicatedlog.common.DelayRange;
 import com.distsys.replicatedlog.common.HttpSupport;
 import com.distsys.replicatedlog.common.Message;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 
@@ -35,8 +37,8 @@ public class SecondaryApplication {
 
     public static void main (String[] args) throws IOException {
         String nodeId = HttpSupport.readNodeId("secondary");
-        long delayMs = HttpSupport.readDelayMs("5000");
-        SecondaryApplication app = new SecondaryApplication(new SecondaryNode(nodeId, delayMs));
+        DelayRange delay = HttpSupport.readDelayRange("5000");
+        SecondaryApplication app = new SecondaryApplication(new SecondaryNode(nodeId, delay));
         int port = HttpSupport.readPort("8080");
 
         app.start(port);
@@ -52,7 +54,7 @@ public class SecondaryApplication {
         
         server.start();
         
-        log.info("Secondary {} listening on port {} (replicationDelayMs={})", node.getNodeId(), server.getAddress().getPort(), node.getReplicationDelayMs());
+        log.info("Secondary {} listening on port {} (replication delay {})", node.getNodeId(), server.getAddress().getPort(), node.describeReplicationDelay());
         return server; 
     }
 
@@ -77,19 +79,33 @@ public class SecondaryApplication {
         String body = HttpSupport.readRequestBody(exchange);
         Message message;
         try {
-            message = Message.fromJson(JsonParser.parseString(body).getAsJsonObject());
+            JsonElement parsed = JsonParser.parseString(body);
+            /* Checked here: getAsJsonObject on an array or a string throws IllegalStateException, which used to end up as 503 */
+            if (!parsed.isJsonObject()) {
+                throw new IllegalArgumentException("Request body must be a JSON object, got: " + parsed);
+            }
+            message = Message.fromJson(parsed.getAsJsonObject());
         }
         catch (JsonParseException | IllegalArgumentException e) {
             HttpSupport.sendPlainText(exchange, 400, "Invalid request body: " + e.getMessage());
             return;
         }
         catch(RuntimeException e) {
-            log.error("Unexpected error while handling POST /messages", e);
+            log.error("Unexpected error while handling POST /replicate", e);
             HttpSupport.sendPlainText(exchange, 503, "Server unavailable: " + e.getMessage());
             return;
         }
 
-        node.receiveMessage(message);
+        try {
+            node.receiveMessage(message);
+        }
+        catch (RuntimeException e) {
+            /* E.g. the delay was interrupted: the delay runs before storing, so the message was NOT stored
+               and must not be acked. Answer instead of leaving the master waiting for its client timeout */
+            log.error("{} failed to receive message id={}", node.getNodeId(), message.getId(), e);
+            HttpSupport.sendPlainText(exchange, 503, "Message id=" + message.getId() + " was not stored: " + e.getMessage());
+            return;
+        }
 
         /* Acknowledgement send*/
         HttpSupport.sendJson(exchange, 200, message.toJson().toString());

@@ -4,10 +4,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.NavigableMap;
 import java.util.TreeMap;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.LongSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.distsys.replicatedlog.common.DelayRange;
 import com.distsys.replicatedlog.common.Message;
 import com.distsys.replicatedlog.common.MessageStore;
 
@@ -51,19 +54,44 @@ public class SecondaryNode {
     private long nextExpected = 1;
     /* Logical name (e.g. "secondary1"); the id the master and the transport address this node by */
     private final String nodeId;
-    private final long replicationDelayMs;
+    /* Delay before storing, drawn per message (design doc, section 11) */
+    private final LongSupplier replicationDelays;
+    private final String replicationDelayDescription;
 
+    /** Fixed delay before storing every message; 0 means none (the harness's Cluster uses 0) */
     public SecondaryNode(String nodeId, long replicationDelayMs) {
+        this(nodeId, DelayRange.fixed(replicationDelayMs));
+    }
+
+    /**
+     * A uniform random delay in [min, max] per message, so concurrent deliveries can be stored out of order
+     */
+    public SecondaryNode(String nodeId, DelayRange replicationDelay) {
+        this(nodeId, delaysFrom(replicationDelay), replicationDelay.toString());
+    }
+
+    /** Any delay sequence, e.g. scripted per message in tests */
+    SecondaryNode(String nodeId, LongSupplier replicationDelays, String replicationDelayDescription) {
         this.nodeId = nodeId;
-        this.replicationDelayMs = replicationDelayMs;
+        this.replicationDelays = replicationDelays;
+        this.replicationDelayDescription = replicationDelayDescription;
+    }
+
+    private static LongSupplier delaysFrom(DelayRange range) {
+        if (range.isFixed()) {
+            return range::minMs;
+        }
+        /* ThreadLocalRandom: deliveries run on many threads at once; maxMs + 1 because the bound is exclusive */
+        return () -> ThreadLocalRandom.current().nextLong(range.minMs(), range.maxMs() + 1);
     }
 
     public String getNodeId() {
         return nodeId;
     }
 
-    public long getReplicationDelayMs() {
-        return replicationDelayMs;
+    /** E.g. "0ms" or "5000..10000ms", for logs */
+    public String describeReplicationDelay() {
+        return replicationDelayDescription;
     }
 
     /**
@@ -91,10 +119,11 @@ public class SecondaryNode {
     public ReceiveOutcome receiveMessage(Message message) {
         /* Outside the lock: concurrent deliveries sleep in parallel, so with per-message delays they can
            be stored out of order, which the hold-back buffer then sorts out */
-        if (replicationDelayMs > 0) {
-            log.debug("{} simulating delay of {}ms before storing id={}", nodeId, replicationDelayMs, message.getId());
+        long delayMs = replicationDelays.getAsLong();
+        if (delayMs > 0) {
+            log.debug("{} simulating delay of {}ms before storing id={}", nodeId, delayMs, message.getId());
         }
-        sleep(replicationDelayMs);
+        sleep(delayMs);
 
         Receipt receipt = store(message);
         logReceipt(message.getId(), receipt);

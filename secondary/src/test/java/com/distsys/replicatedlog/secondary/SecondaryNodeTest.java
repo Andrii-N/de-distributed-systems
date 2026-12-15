@@ -2,6 +2,7 @@ package com.distsys.replicatedlog.secondary;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
@@ -14,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.LongStream;
 
+import com.distsys.replicatedlog.common.DelayRange;
 import com.distsys.replicatedlog.common.Message;
 import com.distsys.replicatedlog.secondary.SecondaryNode.ReceiveOutcome;
 
@@ -85,6 +87,50 @@ public class SecondaryNodeTest {
 
         assertEquals(APPLIED, receive.get(5, TimeUnit.SECONDS));
         assertEquals(List.of(1L), ids(node), "stored once the delay is over, before receive returns (the ack)");
+    }
+
+    /*
+     * Per-message delays alone reorder storing (design doc section 11): id 1 draws 300 ms, id 2 draws 0,
+     * so id 2 is stored first and buffered, and the hold-back buffer restores the order. This is what
+     * REPLICATION_DELAY_MIN_MS/MAX_MS cause in Docker.
+     */
+    @Test
+    void perMessageDelaysLetALaterMessageBeStoredFirst() throws Exception {
+        Iterator<Long> script = List.of(300L, 0L).iterator();
+        SecondaryNode node = new SecondaryNode("secondary1", () -> script.next(), "scripted");
+
+        CompletableFuture<ReceiveOutcome> first = CompletableFuture.supplyAsync(() -> node.receiveMessage(message(1)));
+        Thread.sleep(50);
+        ReceiveOutcome second = node.receiveMessage(message(2));
+
+        assertEquals(BUFFERED, second, "id 2 is stored while id 1 is still in its delay");
+        assertEquals(List.of(2L), node.pendingIds());
+        assertTrue(node.listMsgs().isEmpty());
+
+        assertEquals(APPLIED, first.get(5, TimeUnit.SECONDS));
+        assertEquals(List.of(1L, 2L), ids(node));
+    }
+
+    @Test
+    void delaysFromARangeStayWithinIt() {
+        long minMs = 20;
+        long maxMs = 60;
+        SecondaryNode node = new SecondaryNode("secondary1", new DelayRange(minMs, maxMs));
+
+        for (long id = 1; id <= 10; id++) {
+            long start = System.nanoTime();
+            node.receiveMessage(message(id));
+            long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+            assertTrue(elapsedMs >= minMs, "no delay may beat the minimum, got " + elapsedMs + "ms");
+            /* Upper bound with a margin for scheduling */
+            assertTrue(elapsedMs <= maxMs + 100, "delay should stay near the maximum, got " + elapsedMs + "ms");
+        }
+        assertEquals("20..60ms", node.describeReplicationDelay());
+    }
+
+    @Test
+    void fixedDelayIsDescribedForLogs() {
+        assertEquals("0ms", new SecondaryNode("secondary1", 0).describeReplicationDelay());
     }
 
     /* Ack on receipt still holds: when receiveMessage returns, the message is stored */
