@@ -216,6 +216,8 @@ Goal: the real services speak the new API.
 
 - Done when: `curl` with `{"message":"x","w":4}` against 2 secondaries returns 400, `w=1` returns immediately, `w=3` takes about S2's delay.
 
+> **Done** (see design doc section 11, "Done in Milestone 9"): in Docker, `w=4` → 400 in 0.13 s, `w=1` → 0.11 s, `w=3` → 7.4 s; a `w=1` answered in 0.01 s while a `w=3` waited; secondary2 logged 4 out-of-order arrivals, all held back; `w=3` with secondary2 stopped → 502, not rolled back.
+
 ## Milestone 10: logging (45 min)
 
 Goal: logs that explain the semi-synchronous timeline.

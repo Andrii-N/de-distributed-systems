@@ -525,4 +525,54 @@ Milestone 9 makes the real services behave like the harness: the master's `POST 
   - Msg1 draws a 9 s delay on secondary2, and Msg3 draws 5 s.
   - secondary2 stores Msg3 first and buffers it (`buffered id=3, waiting for id=1`).
   - Msg3's `w = 3` is answered after about 5 s, yet `GET` on secondary2 still hides Msg3 until Msg1 arrives.
-- **A `w = 3` with secondary2 stopped** returns `502` early: the failure is detected at once (7(c)) and nothing is rolled back (7(d)).
+- **A `w = 3` with secondary2 stopped** returns `502` as soon as the send to secondary2 fails (7(c)), and nothing is rolled back (7(d)). How long that send takes to fail depends on the network; in Docker it was about 4 s (see "Done in Milestone 9").
+
+### Done in Milestone 9
+
+**Where it lives.**
+- **Master:** `MasterApplication.handlePost` parses the body, reads `w` with `HttpSupport.parseWriteConcern` (strict: an integer literal in `1..n+1`), calls `appendMsg(text, w)` and maps errors to 400 / 502 / 500. `start(port)` serves it, and `MasterApplicationTest` tests it over HTTP with fake secondaries.
+- **Secondary:** `SecondaryNode.receiveMessage` sleeps, *then* stores, then returns (the ack). The delay is drawn per message from a `DelayRange` (`REPLICATION_DELAY_MIN_MS` / `MAX_MS`, or the old fixed `REPLICATION_DELAY_MS`). `SecondaryApplication` answers 400 for a non-object body and 503 when a receive fails, because then nothing was stored.
+
+**The Docker run** (`docker compose up`, secondary1 0 s, secondary2 5–10 s per message, timed with `curl -w '%{http_code} %{time_total}'`):
+
+| Request | Result | Time |
+|---|---|---|
+| `{"message":"x","w":4}` | `400` "Field w must be between 1 and 3, got: 4" | 0.13 s |
+| `{"message":"x","w":2.5}` | `400` "Field w must be an integer literal between 1 and 3, got: 2.5" | 0.01 s |
+| `{"message":"x","w":"2"}` | `400` "Field w must be a JSON number, got: \"2\"" | 0.01 s |
+| `GET :8080/messages` after the three | `[]`: rejected requests store nothing | |
+| `{"message":"m1"}` (no `w`) | `201`, id 1 | 0.11 s |
+| `{"message":"m2","w":2}` | `201`, id 2 (secondary1 acks) | 0.24 s |
+| `{"message":"m3","w":3}` | `201`, id 3, after secondary2's delay | **7.42 s** |
+| `{"message":"m4","w":3}` in the background, then at once `{"message":"m5","w":1}` | m5: `201` while m4 was still waiting; m4: `201` | m5 **0.01 s**, m4 6.75 s |
+| 5 concurrent `w=1` writes (m6–m10) | all `201` | 0.008–0.03 s each |
+| `{"message":"m11","w":3}` with secondary2 stopped | `502` "Message id=11: 2 ack(s) impossible, 1 of 2 secondaries failed" | 4.02 s |
+| `{"message":"m12","w":2}` with secondary2 stopped | `201`: secondary1 is enough | 0.02 s |
+| `GET :8080/messages` | m1…m12, **m11 included**: a 502 is not rolled back (7(d)) | |
+
+**Lists right after m5 was answered (m4 still waiting):**
+```
+master:     m1 m2 m3 m4 m5
+secondary1: m1 m2 m3 m4 m5
+secondary2: m1 m2 m3          <- a prefix: m4 and m5 are still in their delays
+```
+2 s after the burst, secondary2 listed `m1…m5` while the others had `m1…m10`. 12 s after it, all three listed `m1…m10`.
+
+**secondary2's log: out-of-order arrival in the real system.** Per-message delays let later messages finish their delay first, and the hold-back buffer (section 8) restores the order:
+```
+secondary2 buffered id=2, waiting for id=1 (pending [2])
+secondary2 applied id=1 (visible up to 2)
+secondary2 applied id=3 (visible up to 3)
+secondary2 buffered id=5, waiting for id=4 (pending [5])
+secondary2 applied id=4 (visible up to 5)
+secondary2 applied id=6 (visible up to 6)
+secondary2 buffered id=10, waiting for id=7 (pending [10])
+secondary2 applied id=7 (visible up to 7)
+secondary2 buffered id=9, waiting for id=8 (pending [9, 10])
+secondary2 applied id=8 (visible up to 10)
+```
+Four of ten messages arrived before a predecessor. One arrival released several messages twice (`id=1` released 1–2, `id=8` released 8–10). No `GET` ever showed a gap.
+
+**Two findings:**
+- **"Detected early" depends on how the send fails.** With secondary2 stopped, Docker removes its name from the network's DNS, and the master's HTTP client fails with `ConnectException` ← `UnresolvedAddressException` only after the lookup times out, about 4 s. The coordinator still fails the write the moment that one send fails (7(c)) and doesn't wait for the other acks, but the send itself took 4 s to fail. A refused connection (the host is there, the port is closed) fails in milliseconds. Neither is a timeout of ours; the 60 s request timeout in `SecondaryClient` never came into play.
+- **A stopped secondary doesn't catch up when it's started again.** A restarted secondary2 starts empty with `nextExpected = 1`, but nothing resends the messages it missed. Every new message would wait in its buffer forever, and its `GET` would stay `[]`. It is the same family as the master-restart limitation in section 8, and catching up (retries or a sync on start) is Iteration 3 territory. The run therefore ended with `docker compose down`.
