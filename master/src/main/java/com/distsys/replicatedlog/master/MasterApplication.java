@@ -82,6 +82,7 @@ public final class MasterApplication {
     }
 
     private void handlePost(HttpExchange exchange) throws IOException {
+        long start = System.nanoTime();
         String body = HttpSupport.readRequestBody(exchange);
         String text;
         int w;
@@ -95,7 +96,7 @@ public final class MasterApplication {
             HttpSupport.sendPlainText(exchange, 400, "Invalid request body: " + e.getMessage());
             return;
         }
-        log.info("Received POST /messages (w={})", w);
+        log.info("POST /messages received, w={}", w);
 
         Message message;
         try {
@@ -109,7 +110,8 @@ public final class MasterApplication {
         }
         catch (ReplicationException e) {
             /* Not rolled back: the message stays on the master and on any secondary that got it (design doc, 7d) */
-            log.error("Replication failed for POST /messages (w={})", w, e);
+            /* One line, no stack trace: the coordinator already logged each failed secondary with its cause */
+            log.warn("POST /messages w={} -> 502 after {}ms: {}", w, elapsedMs(start), e.getMessage());
             HttpSupport.sendPlainText(exchange, 502, "Replication failed: " + e.getMessage());
             return;
         }
@@ -119,8 +121,12 @@ public final class MasterApplication {
             return;
         }
 
-        log.info("POST /messages id={} completed: {} node(s) hold it", message.getId(), w);
+        log.info("POST /messages id={} w={} -> 201 after {}ms", message.getId(), w, elapsedMs(start));
         HttpSupport.sendJson(exchange, 201, message.toJson().toString());
+    }
+
+    private static long elapsedMs(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000;
     }
 
     private void handleGet(HttpExchange exchange) throws IOException {

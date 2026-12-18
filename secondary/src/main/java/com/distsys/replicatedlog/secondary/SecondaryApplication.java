@@ -14,6 +14,7 @@ import com.sun.net.httpserver.HttpServer;
 import com.distsys.replicatedlog.common.DelayRange;
 import com.distsys.replicatedlog.common.HttpSupport;
 import com.distsys.replicatedlog.common.Message;
+import com.distsys.replicatedlog.secondary.SecondaryNode.ReceiveOutcome;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
@@ -67,7 +68,7 @@ public class SecondaryApplication {
         /* One snapshot for both the log and the body, so they can't disagree */
         List<Message> snapshot = node.listMsgs();
 
-        log.info("Returning {} replicated message(s)", snapshot.size());
+        log.debug("Returning {} replicated message(s)", snapshot.size());
         HttpSupport.sendJson(exchange, 200, HttpSupport.toJsonArray(snapshot));
     }
 
@@ -96,8 +97,9 @@ public class SecondaryApplication {
             return;
         }
 
+        ReceiveOutcome outcome;
         try {
-            node.receiveMessage(message);
+            outcome = node.receiveMessage(message);
         }
         catch (RuntimeException e) {
             /* E.g. the delay was interrupted: the delay runs before storing, so the message was NOT stored
@@ -107,8 +109,8 @@ public class SecondaryApplication {
             return;
         }
 
-        /* Acknowledgement send*/
+        /* The ack: sent for every outcome, duplicates included (ack on receipt, design doc section 8) */
         HttpSupport.sendJson(exchange, 200, message.toJson().toString());
-        log.info("Acked message id={} (size={})", message.getId(), node.listMsgs().size());
+        log.info("{} acked id={} ({})", node.getNodeId(), message.getId(), outcome);
     }
 }

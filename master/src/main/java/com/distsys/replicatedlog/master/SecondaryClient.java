@@ -44,24 +44,39 @@ public final class SecondaryClient {
                 .POST(HttpRequest.BodyPublishers.ofString(message.toJson().toString()))
                 .build();
 
-        log.info("Dispatching message id={} to secondary {} ({})", message.getId(), name, replicateUri);
-        
+        log.info("id={} dispatching to {} ({})", message.getId(), name, replicateUri);
+
+        /* No error logs here: the coordinator logs every failure once, with timing. The exception message
+           carries the root cause, e.g. UnresolvedAddressException when a container is stopped */
         try {
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
-                throw new ReplicationException(name + " responded with status " + response.statusCode());
+                throw new ReplicationException("Message id=" + message.getId() + ": " + name + " responded "
+                        + response.statusCode() + " " + response.body());
             }
-            log.info("Received ack for message id={} from secondary {}", message.getId(), name);
+            log.debug("id={} HTTP 200 from {}", message.getId(), name);
         }
         catch (IOException e) {
-            log.error("Unexpected error while replicating messages id={}", message.getId(), e);
-            throw new ReplicationException("Failed to replicate message id=" + message.getId() + " to secondary " + name, e);
+            throw new ReplicationException("Message id=" + message.getId() + " not delivered to " + name + ": " + rootCause(e), e);
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.error("Unexpected error while replicating messages id={}", message.getId(), e);
-            throw new ReplicationException("Failed to replicate message id=" + message.getId() + " to secondary " + name, e);
+            throw new ReplicationException("Message id=" + message.getId() + " to " + name + ": interrupted while waiting for the ack", e);
         }
+    }
 
+    /* "ConnectException <- UnresolvedAddressException": java.net exceptions often have a null message, the class names say it all */
+    private static String rootCause(Throwable e) {
+        StringBuilder chain = new StringBuilder();
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (!chain.isEmpty()) {
+                chain.append(" <- ");
+            }
+            chain.append(t.getClass().getSimpleName());
+            if (t.getMessage() != null) {
+                chain.append(" (").append(t.getMessage()).append(')');
+            }
+        }
+        return chain.toString();
     }
 }

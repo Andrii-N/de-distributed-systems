@@ -228,6 +228,8 @@ Log at least:
 
 - Done when: from the three containers' logs alone you can see Msg4 being answered while Msg3 is still waiting, and S2 buffering an out-of-order message.
 
+> **Done** (see design doc section 12): one Docker run shows `id=4 w=1 -> 201 after 1ms` while id=3 had `ack 1/2`, then `secondary2 buffered id=3, waiting for id=2` and `applied id=2..3`; Msg3 (`w=3`) was answered while secondary2 still hid it.
+
 ## Milestone 11: Docker and the manual acceptance run (1-2 hours)
 
 - Update `docker-compose.yml`: `secondary2` gets the 5-10 s random delay. Leave `secondary1` without one.

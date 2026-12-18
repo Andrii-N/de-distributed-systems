@@ -120,9 +120,8 @@ public class SecondaryNode {
         /* Outside the lock: concurrent deliveries sleep in parallel, so with per-message delays they can
            be stored out of order, which the hold-back buffer then sorts out */
         long delayMs = replicationDelays.getAsLong();
-        if (delayMs > 0) {
-            log.debug("{} simulating delay of {}ms before storing id={}", nodeId, delayMs, message.getId());
-        }
+        /* Logged on arrival with the delay actually drawn, so the log shows why a later id is stored first */
+        log.info("{} received id={}, storing in {}ms", nodeId, message.getId(), delayMs);
         sleep(delayMs);
 
         Receipt receipt = store(message);
@@ -160,8 +159,9 @@ public class SecondaryNode {
     /* One line per receive, logged outside the lock */
     private void logReceipt(long id, Receipt receipt) {
         switch (receipt.outcome()) {
-            case APPLIED -> log.info("{} applied id={} (visible up to {})",
-                    nodeId, id, receipt.nextExpected() - 1);
+            /* An APPLIED arrival is always the first id it releases, so the range is id..nextExpected-1 */
+            case APPLIED -> log.info("{} applied id={}", nodeId,
+                    receipt.nextExpected() - 1 == id ? String.valueOf(id) : id + ".." + (receipt.nextExpected() - 1));
             case BUFFERED -> log.info("{} buffered id={}, waiting for id={} (pending {})",
                     nodeId, id, receipt.nextExpected(), receipt.pendingIds());
             case DUPLICATE -> log.info("{} ignored duplicate id={}", nodeId, id);

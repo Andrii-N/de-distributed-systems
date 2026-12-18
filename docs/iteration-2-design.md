@@ -576,3 +576,57 @@ Four of ten messages arrived before a predecessor. One arrival released several 
 **Two findings:**
 - **"Detected early" depends on how the send fails.** With secondary2 stopped, Docker removes its name from the network's DNS, and the master's HTTP client fails with `ConnectException` ← `UnresolvedAddressException` only after the lookup times out, about 4 s. The coordinator still fails the write the moment that one send fails (7(c)) and doesn't wait for the other acks, but the send itself took 4 s to fail. A refused connection (the host is there, the port is closed) fails in milliseconds. Neither is a timeout of ours; the 60 s request timeout in `SecondaryClient` never came into play.
 - **A stopped secondary doesn't catch up when it's started again.** A restarted secondary2 starts empty with `nextExpected = 1`, but nothing resends the messages it missed. Every new message would wait in its buffer forever, and its `GET` would stay `[]`. It is the same family as the master-restart limitation in section 8, and catching up (retries or a sync on start) is Iteration 3 territory. The run therefore ended with `docker compose down`.
+
+## 12. Logging (Milestone 10)
+
+The goal: the three containers' logs alone explain the semi-synchronous timeline, without a debugger or extra requests.
+
+### What each node logs (INFO)
+
+| Node | Line | Meaning |
+|---|---|---|
+| master | `POST /messages received, w=3` | a valid request; invalid ones log `POST /messages rejected: <reason>` |
+| master | `Appended message id=3 to master log (w=3), replicating to secondaries` | the id (sequence) is assigned |
+| master | `id=3 w=3 dispatching to [secondary1, secondary2], waiting for 2 ack(s)` | the coordinator starts, with how many acks it needs |
+| master | `id=3 dispatching to secondary2 (http://…/replicate)` | one HTTP send per secondary |
+| master | `id=3 ack 1/2 from secondary1 (+22ms)` | a required ack, with the running count `k/(w−1)` |
+| master | `id=3 has 2 required ack(s), responding after 5262ms` / `POST /messages id=3 w=3 -> 201 after 5263ms` | the client is answered |
+| master | `id=1 background ack from secondary2 (+5559ms, 5559ms after the write was answered)` | an ack that arrived **after** the response |
+| master | `id=11 secondary2 failed (+3996ms): … not delivered to secondary2: ConnectException <- UnresolvedAddressException` | a failed send with its root cause, once (WARN); then `POST /messages w=3 -> 502 after …ms: …` |
+| secondary | `secondary2 received id=4, storing in 7462ms` | arrival, with the delay **actually drawn** for this message |
+| secondary | `secondary2 buffered id=3, waiting for id=2 (pending [3])` | stored but hidden behind a gap |
+| secondary | `secondary2 applied id=2..3` | became visible; a range when one arrival released buffered successors |
+| secondary | `secondary2 ignored duplicate id=2` | already visible or pending |
+| secondary | `secondary2 acked id=3 (BUFFERED)` | the HTTP 200, with what the receive did |
+
+Changed in this milestone:
+- **Secondary:** the arrival line with the drawn delay is new (before, nothing was logged until after the delay, and the delay only at DEBUG). `applied` shows the released range instead of "visible up to". The ack line names the node and the outcome. `GET` requests moved to DEBUG.
+- **Master:** every POST ends with one line giving status and total time. A 502 is one WARN line instead of a stack trace. `SecondaryClient` no longer logs errors at all, because the coordinator logs each failure once; instead, its exception message carries the root-cause chain, so `UnresolvedAddressException` appears in the log line (in Milestone 9 it was buried in a stack trace). Its "received ack" line moved to DEBUG, since the coordinator logs every ack with timing.
+
+Excerpts from earlier sections (`applied id=1 (visible up to 2)`) show the format before this milestone.
+
+### The spec scenario, from the logs alone
+
+Docker, secondary1 0 s, secondary2 5–10 s per message. Msg1 `w=1`, Msg2 `w=2`, Msg3 `w=3` in the background, Msg4 `w=1` 0.5 s later. curl measured 0.17 s, 0.16 s, **5.28 s** and **0.02 s**. All three containers' logs merged and sorted by timestamp (lines within the same millisecond may appear swapped):
+
+```
+42.652 MasterApplication:      POST /messages received, w=3
+42.652 ReplicationCoordinator: id=3 w=3 dispatching to [secondary1, secondary2], waiting for 2 ack(s)
+42.666 SecondaryNode:          secondary2 received id=3, storing in 5241ms
+42.674 ReplicationCoordinator: id=3 ack 1/2 from secondary1 (+22ms)                <- Msg3 now waits for secondary2
+43.213 MasterApplication:      POST /messages received, w=1
+43.213 MasterNode:             Appended message id=4 to master log (w=1), replicating to secondaries
+43.214 MasterApplication:      POST /messages id=4 w=1 -> 201 after 1ms             <- Msg4 answered while Msg3 waits
+43.226 SecondaryNode:          secondary2 received id=4, storing in 7462ms
+47.630 SecondaryNode:          secondary2 applied id=1
+47.907 SecondaryNode:          secondary2 buffered id=3, waiting for id=2 (pending [3])   <- Msg3 overtook Msg2
+47.910 SecondaryApplication:   secondary2 acked id=3 (BUFFERED)
+47.913 ReplicationCoordinator: id=3 ack 2/2 from secondary2 (+5261ms)
+47.914 MasterApplication:      POST /messages id=3 w=3 -> 201 after 5263ms          <- answered; secondary2 still lists only Msg1
+48.521 SecondaryNode:          secondary2 applied id=2..3
+48.524 ReplicationCoordinator: id=2 background ack from secondary2 (+6213ms, 6058ms after the write was answered)
+50.688 SecondaryNode:          secondary2 applied id=4
+50.694 ReplicationCoordinator: id=4 background ack from secondary2 (+7481ms, 7481ms after the write was answered)
+```
+
+Msg2 drew a 6136 ms delay on secondary2 and Msg3 only 5241 ms, so Msg3 was stored first and buffered. Msg3's `w = 3` was answered at 47.914 with secondary2 still listing only `[Msg1]`: the "reads can lag behind acks" consequence of ack on receipt (section 8), visible in a real run. 0.6 s later `applied id=2..3` closed the gap. At the end all three nodes listed `Msg1 Msg2 Msg3 Msg4`.
