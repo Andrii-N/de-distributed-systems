@@ -751,11 +751,11 @@ The roadmap's closing checklist, run once more against the **final code**, with 
 
 | # | Item | How | Result |
 |---|---|---|---|
-| 1 | `w=1`, `w=2`, `w=3` latencies match "master only", "fastest secondary", "slowest secondary" | 12.5: 3 timed curl samples of each on the Docker stack | pending |
+| 1 | `w=1`, `w=2`, `w=3` latencies match "master only", "fastest secondary", "slowest secondary" | 12.5: 3 timed curl samples of each on the Docker stack | **PASS**: `w=1` 8–19 ms, `w=2` 24–32 ms, `w=3` = S2's draw + 14–25 ms |
 | 2 | Msg4 (`w=1`) completes while Msg3 (`w=3`) is still blocked | 12.4: `scripts/acceptance.sh` on a fresh stack | **PASS**: Msg4 201 in 11 ms while Msg3 waited 7.2 s |
 | 3 | S2 temporarily shows a strict prefix, never gaps or out of order, then converges | 12.4, same run; 12.6 under load | Docker run: **PASS** (S2 `[]` → all four, 3 messages held back behind id 1); under load: pending |
 | 4 | The `reorderMessages` test passes, and fails without the ordering logic | 12.3: harness run plus one mutation of `SecondaryNode` | **PASS**: green on the real code; the mutation fails 47 tests in 6 classes, including all 3 `ReorderTest` tests |
-| 5 | Invalid `w` gives 400 | 12.5: curl with each invalid value; the master's list length unchanged afterwards | pending |
+| 5 | Invalid `w` gives 400 | 12.5: curl with each invalid value; the master's list length unchanged afterwards | **PASS**: 12 invalid values → 400, master count unchanged; missing `w` → 201 (default `w=1`) |
 | 6 | 50 parallel `w=1` posts: all three nodes eventually list identical sequences | 12.6: `scripts/stress.sh` | pending |
 | 7 | Stop S2: `w=2` works, `w=3` fails with 502 and doesn't hang; what Iteration 3 changes | 12.7 | pending |
 | 8 | `mvn test` green and repeatable; logs tell the full story | 12.2: three clean builds; 12.8: log review | builds: **PASS** (3 of 3 green, 208 tests each); logs: pending |
@@ -881,3 +881,64 @@ A harder run than the one in section 13. Msg1 drew the longest delay (8.5 s), so
 It also shows, for the first time in Docker, **what an ack means** (section 8, ack on receipt). Msg3's `w=3` was answered at 08.267 on S2's ack for id 3, but id 3 was only **buffered** there: S2's `GET` showed nothing until 08.479, 212 ms later. The client got "written to all three nodes" while one of them did not show it yet. That is the decision we made: the ack says "stored, will become visible once its predecessors are", not "visible now". With acks on visibility, Msg3's ack would have waited for id 1, here only 0.2 s longer, but in general as long as the slowest earlier message.
 
 **Result: item 2 passes; item 3 passes in Docker** (12.6 repeats it under load).
+
+### 12.5: latency per `w`, and invalid `w`
+
+**Setup.** The same stack right after 12.4 (master holding Msg1…Msg4). One Git Bash script, kept out of the repo: 3 sequential POSTs each of `w=1`, `w=2`, `w=3`, timed with curl's `%{time_total}`; then 12 invalid values; then one POST without `w`. Raw output in `verification-w-latency-invalid.log`, the matching container logs in `verification-w-latency-container.log`.
+
+**A false start, kept for honesty.** The first run sent `{"text": …}` instead of `{"message": …}`. Every request, valid `w` or not, came back `400 Missing required field: message`, and nothing was appended (count stayed 4). It proved nothing about `w`, so it doesn't count; its output is in `verification-w-latency-invalid-wrong-field.log`. It is a reminder of why each check states its expected result first: "all 400" looked fine for the invalid values, and only the valid ones exposed it.
+
+#### Item 1: latencies
+
+**Expected:** `w=1` = the master alone, a few ms; `w=2` = the fastest secondary, S1 with no delay, tens of ms; `w=3` = the slowest secondary, S2, at least 5000 ms and close to the delay S2 drew for that message.
+
+| Sample | `w=1` | `w=2` | `w=3` | S2's draw for that `w=3` message |
+|---|---|---|---|---|
+| 1 | 12 ms | 29 ms | 5171 ms | 5090 ms |
+| 2 | 8 ms | 32 ms | 8101 ms | 8075 ms |
+| 3 | 19 ms | 24 ms | 8705 ms | 8682 ms |
+
+Measured by curl (client side, including Docker Desktop's port forwarding). The master's own log gives the server side, and shows **what each `w` waited for**:
+
+```
+14:54:15.247 POST /messages id=7 w=1 -> 201 after 2ms                  <- master only
+14:54:15.266 secondary2 received id=7, storing in 7119ms                 (replication still goes on)
+14:54:15.714 id=9 ack 1/1 from secondary1 (+18ms)
+14:54:15.716 POST /messages id=9 w=2 -> 201 after 21ms                 <- S1's ack
+14:54:21.555 secondary2 received id=12, storing in 8075ms
+14:54:21.562 id=12 ack 1/2 from secondary1 (+15ms)
+14:54:29.637 id=12 ack 2/2 from secondary2 (+8089ms)
+14:54:29.638 POST /messages id=12 w=3 -> 201 after 8092ms              <- S2's ack
+```
+
+- **`w=1` is the master alone:** 1–4 ms on the server. The message is still sent to both secondaries (id 7 reached S2 19 ms after the answer); `w` only decides how long the client waits, not who receives.
+- **`w=2` is the fastest secondary:** the answer comes 1–2 ms after S1's ack (+12 to +18 ms). S2's 6–10 s delays for ids 8–10 did not touch it.
+- **`w=3` is the slowest secondary:** each answer is **S2's own draw plus 14–25 ms** (5090 → 5114, 8075 → 8092, 8682 → 8690 server side). The latency of `w=3` is not "about 7.5 s", it is exactly that message's delay on the slowest node.
+- Sending the samples one after another kept each `w=3` independent: S2 had already stored everything earlier, so no message waited behind another (compare 12.4, where id 3 was only buffered when acked).
+
+All three nodes listed ids 1–14 afterwards.
+
+#### Item 5: invalid `w`
+
+**Expected:** 400 for every value below, with a message naming the problem, and the master's count unchanged.
+
+| `w` | Status | Message |
+|---|---|---|
+| `0` | 400 | `Field w must be between 1 and 3, got: 0` |
+| `4` (n+2) | 400 | `Field w must be between 1 and 3, got: 4` |
+| `-1` | 400 | `Field w must be between 1 and 3, got: -1` |
+| `2.5` | 400 | `Field w must be an integer literal between 1 and 3, got: 2.5` |
+| `3.0` | 400 | `… integer literal …, got: 3.0` |
+| `3e0` | 400 | `… integer literal …, got: 3e0` |
+| `"2"` | 400 | `Field w must be a JSON number, got: "2"` |
+| `true` | 400 | `… JSON number, got: true` |
+| `null` | 400 | `… JSON number, got: null` |
+| `4294967298` | 400 | `Field w must be an integer between 1 and 3, got: 4294967298` (not wrapped to 2) |
+| `[]` | 400 | `… JSON number, got: []` |
+| `{}` | 400 | `… JSON number, got: {}` |
+
+Master count before 13, **after 13**; no message with the text `INVALID` on the master. Validation happens before an id is taken, so a rejected request takes no id and leaves no message behind (`MasterApplication.handlePost` parses `w` before `appendMsg`).
+
+**Missing `w` → `201`** (id 14, logged as `w=1`). That is our decision from section 1, the default `w=1`, not a gap in the checklist: the roadmap item asks for 400 on a missing `w` only "if you chose to reject".
+
+**Result: items 1 and 5 pass.**
