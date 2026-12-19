@@ -730,3 +730,62 @@ The step 5 snapshot was taken at once (`[]`); the lists printed under it came a 
 Msg3 drew 7628 ms on secondary2 and Msg4, sent 0.6 s later, only 6649 ms, so Msg4 arrived first. secondary2 held it back until Msg3 came in and then released both: the spec's "never Msg4 without Msg3", in the real system and by chance alone.
 
 The script also passed earlier the same day on the previous images (10/10: Msg1 134 ms, Msg2 34 ms, Msg4 7 ms, Msg3 7266 ms), and failed as designed in the three negative runs above.
+
+## 14. Final verification (Milestone 12)
+
+The roadmap's closing checklist, run once more against the **final code**, with the evidence kept for the submission.
+
+### Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| Fresh or reused evidence | **Everything is rerun** on the commit being verified. Earlier sections are linked for depth, not counted as proof | A result from Milestone 9 says nothing about code changed in Milestones 10–11 (logging, the delay moving before the store). |
+| Which commit | The commit is written at the top of each result. If code changes during Milestone 12 (only a logging fix from 12.8 is allowed), the affected checks are rerun | Evidence that names its commit can be checked later. |
+| Where the record lives | This section: one row per checklist item, with how it was checked, a short excerpt and the result | The design doc already holds every decision; the checklist belongs next to them. |
+| Raw output | Full outputs (Maven logs, curl transcripts, `docker compose logs`) go to `verification-*.log` in the repo root, **git-ignored** like `acceptance-*.log`. Only excerpts are committed | Full logs are thousands of lines and differ on every run; the excerpt is what someone reviewing actually reads. |
+| What "pass" means | Each check states what is expected **before** it runs (numbers or exact output), and a result that differs is a fail, even when it "looks fine" | The same rule as the acceptance script (section 13): proof is a match against an expectation, not an impression. |
+| Flaky results | A single unexplained failure, in any repeat, stops the milestone until it is explained. Rerunning until it passes doesn't count | "Repeatable" is part of item 8. |
+| Order | Build and harness first (12.2, 12.3, no Docker); then one Docker session: fresh stack → acceptance script → latencies and invalid `w` → stress → stop S2 last, because it breaks S2 | The acceptance script needs an empty master, and the stop-S2 check leaves the stack unusable. |
+
+### Checklist
+
+| # | Item | How | Result |
+|---|---|---|---|
+| 1 | `w=1`, `w=2`, `w=3` latencies match "master only", "fastest secondary", "slowest secondary" | 12.5: 3 timed curl samples of each on the Docker stack | pending |
+| 2 | Msg4 (`w=1`) completes while Msg3 (`w=3`) is still blocked | 12.4: `scripts/acceptance.sh` on a fresh stack | pending |
+| 3 | S2 temporarily shows a strict prefix, never gaps or out of order, then converges | 12.4, same run; 12.6 under load | pending |
+| 4 | The `reorderMessages` test passes, and fails without the ordering logic | 12.3: harness run plus one mutation of `SecondaryNode` | pending |
+| 5 | Invalid `w` gives 400 | 12.5: curl with each invalid value; the master's list length unchanged afterwards | pending |
+| 6 | 50 parallel `w=1` posts: all three nodes eventually list identical sequences | 12.6: `scripts/stress.sh` | pending |
+| 7 | Stop S2: `w=2` works, `w=3` fails with 502 and doesn't hang; what Iteration 3 changes | 12.7 | pending |
+| 8 | `mvn test` green and repeatable; logs tell the full story | 12.2: three clean builds; 12.8: log review | builds: **PASS** (3 of 3 green, 208 tests each); logs: pending |
+
+### 12.2: build and tests
+
+**Setup.** Commit `77c3625`, OpenJDK 25.0.4.1, Maven 3.9.16. `mvn clean verify` three times in a row from Git Bash; raw logs in `verification-mvn-run-{1,2,3}.log`.
+
+**Expected:** every run green, with the same test count as before Milestone 11 (39 / 52 / 25 / 92), and no test that fails in one run and passes in another.
+
+| Run | common | master | secondary | harness | Total | Wall time | Result |
+|---|---|---|---|---|---|---|---|
+| 1 | 39 | 52 | 25 | 92 | 208 | 60 s | `BUILD SUCCESS` |
+| 2 | 39 | 52 | 25 | 92 | 208 | 60 s | `BUILD SUCCESS` |
+| 3 | 39 | 52 | 25 | 92 | 208 | 59 s | `BUILD SUCCESS` |
+
+0 failures, 0 errors, 0 skipped in every run. The 208 include the repeated tests: `AcceptanceTest` alone runs 16 times per build (10 with a fresh random seed, 1 with the fixed seed 42, 5 with Msg4 forced to overtake Msg3), so the acceptance scenario ran 48 times in total.
+
+**Where the time goes** (run 1; the other runs are within 1 s):
+
+| Module or class | Time |
+|---|---|
+| harness module | 39.3 s |
+| `AcceptanceTest` (16 runs) | 22.9 s |
+| `WriteConcernTest` | 4.1 s |
+| `TotalOrderTest` (18) | 3.8 s |
+| master module | 8.2 s |
+| secondary module | 6.3 s |
+| common module | 4.1 s |
+
+`AcceptanceTest` dominates because each run waits through S2's real delay; module times varied by less than 1 s between runs, so nothing is creeping (no growing timeouts, no tests sliding toward their `@Timeout`).
+
+**Result: the build half of item 8 passes.** The "logs tell the full story" half is checked in 12.8.

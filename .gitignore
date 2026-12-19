@@ -7,3 +7,5 @@ dependency-reduced-pom.xml
 .env
 # Acceptance run evidence (scripts/acceptance.sh)
 acceptance-*.log
+# Milestone 12 verification evidence (raw outputs; excerpts go to the design doc, section 14)
+verification-*.log
