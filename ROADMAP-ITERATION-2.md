@@ -234,6 +234,8 @@ Log at least:
 
 - Update `docker-compose.yml`: `secondary2` gets the 5-10 s random delay. Leave `secondary1` without one.
 - Write the acceptance scenario as a script you can rerun: one for Git Bash, one for PowerShell (you run Windows), or one of them plus clear instructions.
+
+> **Decided** (see [docs/iteration-2-design.md](docs/iteration-2-design.md), section 13): **Git Bash only**, `scripts/acceptance.sh`; it checks itself (PASS/FAIL, exit code), requires a fresh stack, waits for readiness, keeps Msg3 ahead of Msg4 by polling for id 3, and saves the containers' logs. `.gitattributes` keeps `*.sh` LF.
   - Step 3 (Msg3, `w=3`) must run in the background (`&` in Bash, `Start-Job` / `Start-Process` in PowerShell). Remember to wait for it at the end.
   - Print timestamps per step so the output itself proves Msg4 wasn't blocked.
   - After step 4, GET all three nodes immediately, then again after ~10 s to show convergence.

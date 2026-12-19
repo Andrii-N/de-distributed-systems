@@ -630,3 +630,28 @@ Docker, secondary1 0 s, secondary2 5–10 s per message. Msg1 `w=1`, Msg2 `w=2`,
 ```
 
 Msg2 drew a 6136 ms delay on secondary2 and Msg3 only 5241 ms, so Msg3 was stored first and buffered. Msg3's `w = 3` was answered at 47.914 with secondary2 still listing only `[Msg1]`: the "reads can lag behind acks" consequence of ack on receipt (section 8), visible in a real run. 0.6 s later `applied id=2..3` closed the gap. At the end all three nodes listed `Msg1 Msg2 Msg3 Msg4`.
+
+## 13. The manual acceptance run in Docker (Milestone 11)
+
+The spec's acceptance scenario against the real services, as a script that can be rerun and that **checks its own result**: M + S1 (no delay) + S2 (5–10 s per message), Msg1 `w=1`, Msg2 `w=2`, Msg3 `w=3` waits, Msg4 `w=1` is answered meanwhile, S2 shows a prefix, then every node converges.
+
+### Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| Which shell | **Git Bash only**: `scripts/acceptance.sh`. No PowerShell version. | Git Bash ships a real `curl`, `date` with milliseconds and `&`/`wait`; PowerShell 5.1 would need `curl.exe` quoting workarounds and a second background mechanism. Run it from Git Bash on Windows (`bash scripts/acceptance.sh`). |
+| Print or check | **Check.** Every expectation prints `PASS` or `FAIL` with the measured value; the script exits `1` if anything failed, `0` otherwise | A line like `PASS Msg4 answered in 0.02s while Msg3 was still waiting` is proof by itself; raw timings need someone to interpret them. The exit code makes the run usable as a gate. |
+| Who starts Docker | Not the script. It **requires a fresh stack**: if the master's log is not empty, it stops and prints `docker compose down && docker compose up -d --build` | Ids must start at 1 for "Msg1…Msg4" to mean anything. A script that runs `down` itself could tear down a stack someone is looking at. |
+| Readiness | Before step 1, poll `GET /messages` on ports 8080, 8081 and 8082 until all answer, for up to 30 s | Right after `up` the JVMs need a few seconds; without this the first POST fails on a cold start. |
+| Timestamps | Every step line starts with `date +%T.%3N` (`HH:MM:SS.mmm`) | The output itself shows Msg4 completing between Msg3's start and end. |
+| Msg3 in the background | `post Msg3 &`, its output into a temp file, its PID kept; `wait $pid` at the end | The spec's "Msg3 waits" while "Msg4 OK" needs two requests in flight. |
+| Msg3 before Msg4 | After starting Msg3, **poll until the master holds 3 messages**, then send Msg4 | The same trap as section 10: without it Msg4 could take id 3, and the rest of the run would check a different scenario. |
+| "Still waiting" | When Msg4's response has arrived, Msg3's request is still running (`kill -0 $pid` succeeds, its result file is empty) | Anchored on the actual process, not on a guessed time. |
+| Thresholds | "quick": under **1 s**; Msg3: **at least 5 s** (S2's minimum delay) and `201` | Docker on Windows adds more jitter than the harness; 1 s is still 5× below S2's minimum delay, so "waited for S2" can't pass as quick. |
+| S2 right after Msg4 | Must be a **strict prefix** of `Msg1…Msg4` and must not contain Msg4. Master is asserted directly; S1 is polled for up to 1 s (Msg4 was `w=1`) | The spec's `S2: [Msg1, (Msg2), (Msg3)]`. Polling S1 is the same "w=1 returns before S1 has it" consequence as in section 10. |
+| Convergence | About 10 s after Msg3 returns (more than S2's maximum delay), all three lists must be equal to `Msg1 Msg2 Msg3 Msg4`; polled up to 15 s rather than one fixed sleep | Eventual consistency; polling keeps a slow run from failing for no reason. |
+| JSON without `jq` | Message texts extracted with `grep -o '"text":"[^"]*"'` | Git Bash has no `jq` by default; the texts are all the checks need. |
+| Line endings | `.gitattributes` gets `*.sh text eol=lf` | With `core.autocrlf=true`, a CRLF checkout breaks bash with `$'\r': command not found`. |
+| Git Bash path rewriting | The script passes no arguments starting with `/`; URLs like `localhost:8080/messages` are safe. If one is ever needed, prefix the command with `MSYS_NO_PATHCONV=1` | MSYS rewrites `/foo` arguments to native programs into `C:/Program Files/Git/foo`, the gotcha from Iteration 1. |
+| Evidence | At the end, `docker compose logs --no-log-prefix` is saved to `acceptance-<date>-<time>.log` in the repo root, git-ignored (`acceptance-*.log`) | Milestone 12 asks to keep the output; the logs show the same timeline from the nodes' side (section 12). |
+| Proving it can fail | Two negative runs: rerun without a fresh stack (the precondition stops it), and run with `secondary2` stopped (Msg3 → 502, so "Msg3 waits" and convergence print `FAIL`, exit `1`) | A script that only ever prints `PASS` proves nothing. |
