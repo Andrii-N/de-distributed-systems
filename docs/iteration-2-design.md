@@ -753,10 +753,10 @@ The roadmap's closing checklist, run once more against the **final code**, with 
 |---|---|---|---|
 | 1 | `w=1`, `w=2`, `w=3` latencies match "master only", "fastest secondary", "slowest secondary" | 12.5: 3 timed curl samples of each on the Docker stack | **PASS**: `w=1` 8–19 ms, `w=2` 24–32 ms, `w=3` = S2's draw + 14–25 ms |
 | 2 | Msg4 (`w=1`) completes while Msg3 (`w=3`) is still blocked | 12.4: `scripts/acceptance.sh` on a fresh stack | **PASS**: Msg4 201 in 11 ms while Msg3 waited 7.2 s |
-| 3 | S2 temporarily shows a strict prefix, never gaps or out of order, then converges | 12.4, same run; 12.6 under load | Docker run: **PASS** (S2 `[]` → all four, 3 messages held back behind id 1); under load: pending |
+| 3 | S2 temporarily shows a strict prefix, never gaps or out of order, then converges | 12.4 | Docker run: **PASS** (S2 `[]` → all four, 3 messages held back behind id 1); the load variant was skipped with 12.6 |
 | 4 | The `reorderMessages` test passes, and fails without the ordering logic | 12.3: harness run plus one mutation of `SecondaryNode` | **PASS**: green on the real code; the mutation fails 47 tests in 6 classes, including all 3 `ReorderTest` tests |
 | 5 | Invalid `w` gives 400 | 12.5: curl with each invalid value; the master's list length unchanged afterwards | **PASS**: 12 invalid values → 400, master count unchanged; missing `w` → 201 (default `w=1`) |
-| 6 | 50 parallel `w=1` posts: all three nodes eventually list identical sequences | 12.6: `scripts/stress.sh` | pending |
+| 6 | 50 parallel `w=1` posts: all three nodes eventually list identical sequences | — | **Skipped**: out of scope by decision; see "12.6: skipped" below |
 | 7 | Stop S2: `w=2` works, `w=3` fails with 502 and doesn't hang; what Iteration 3 changes | 12.7 | pending |
 | 8 | `mvn test` green and repeatable; logs tell the full story | 12.2: three clean builds; 12.8: log review | builds: **PASS** (3 of 3 green, 208 tests each); logs: pending |
 
@@ -942,3 +942,9 @@ Master count before 13, **after 13**; no message with the text `INVALID` on the 
 **Missing `w` → `201`** (id 14, logged as `w=1`). That is our decision from section 1, the default `w=1`, not a gap in the checklist: the roadmap item asks for 400 on a missing `w` only "if you chose to reject".
 
 **Result: items 1 and 5 pass.**
+
+### 12.6: skipped
+
+The Docker stress check (50 parallel `w=1` POSTs, then identical lists on all three nodes) was **left out of scope by decision**, and item 6 is not claimed as verified in Docker.
+
+What covers the same property, in the harness only: `TotalOrderTest` sends 20 concurrent writes (30 in `secondaryNeverShowsAGapWhileWritesArrive`) through jittered links and checks that every node ends with the master's order and never shows a gap meanwhile; it was green in all three builds of 12.2 and failed completely without the hold-back buffer in 12.3. That is the same logic with fewer messages and no real HTTP, so it is supporting evidence, not a substitute for the Docker run.
