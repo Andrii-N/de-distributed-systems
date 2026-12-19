@@ -88,6 +88,8 @@ public class SecondaryApplication {
             message = Message.fromJson(parsed.getAsJsonObject());
         }
         catch (JsonParseException | IllegalArgumentException e) {
+            /* WARN: only the master calls this endpoint, so an invalid body means a bug or a stranger, never a user typo */
+            log.warn("{} POST /replicate -> 400: {}", node.getNodeId(), e.getMessage());
             HttpSupport.sendPlainText(exchange, 400, "Invalid request body: " + e.getMessage());
             return;
         }

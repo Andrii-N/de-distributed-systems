@@ -92,7 +92,8 @@ public final class MasterApplication {
             w = HttpSupport.parseWriteConcern(json, masterNode.maxWriteConcern());
         }
         catch (IllegalArgumentException | JsonParseException e) {
-            log.info("POST /messages rejected: {}", e.getMessage());
+            /* Same "-> status after" shape as the 201 and 502 lines, so one grep finds every outcome */
+            log.info("POST /messages -> 400 after {}ms: {}", elapsedMs(start), e.getMessage());
             HttpSupport.sendPlainText(exchange, 400, "Invalid request body: " + e.getMessage());
             return;
         }
@@ -104,7 +105,7 @@ public final class MasterApplication {
         }
         catch (IllegalArgumentException e) {
             /* Safety net: the node validates w too; if the two checks ever disagree, it is still the client's input */
-            log.info("POST /messages rejected by the node: {}", e.getMessage());
+            log.info("POST /messages w={} -> 400 after {}ms, rejected by the node: {}", w, elapsedMs(start), e.getMessage());
             HttpSupport.sendPlainText(exchange, 400, "Invalid request: " + e.getMessage());
             return;
         }

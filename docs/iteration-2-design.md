@@ -585,7 +585,7 @@ The goal: the three containers' logs alone explain the semi-synchronous timeline
 
 | Node | Line | Meaning |
 |---|---|---|
-| master | `POST /messages received, w=3` | a valid request; invalid ones log `POST /messages rejected: <reason>` |
+| master | `POST /messages received, w=3` | a valid request; invalid ones log `POST /messages -> 400 after 2ms: <reason>` |
 | master | `Appended message id=3 to master log (w=3), replicating to secondaries` | the id (sequence) is assigned |
 | master | `id=3 w=3 dispatching to [secondary1, secondary2], waiting for 2 ack(s)` | the coordinator starts, with how many acks it needs |
 | master | `id=3 dispatching to secondary2 (http://…/replicate)` | one HTTP send per secondary |
@@ -598,6 +598,7 @@ The goal: the three containers' logs alone explain the semi-synchronous timeline
 | secondary | `secondary2 applied id=2..3` | became visible; a range when one arrival released buffered successors |
 | secondary | `secondary2 ignored duplicate id=2` | already visible or pending |
 | secondary | `secondary2 acked id=3 (BUFFERED)` | the HTTP 200, with what the receive did |
+| secondary | `secondary2 POST /replicate -> 400: <reason>` | an invalid replication body (WARN: only the master calls this, so it means a bug) |
 
 Changed in this milestone:
 - **Secondary:** the arrival line with the drawn delay is new (before, nothing was logged until after the delay, and the delay only at DEBUG). `applied` shows the released range instead of "visible up to". The ack line names the node and the outcome. `GET` requests moved to DEBUG.
@@ -757,8 +758,8 @@ The roadmap's closing checklist, run once more against the **final code**, with 
 | 4 | The `reorderMessages` test passes, and fails without the ordering logic | 12.3: harness run plus one mutation of `SecondaryNode` | **PASS**: green on the real code; the mutation fails 47 tests in 6 classes, including all 3 `ReorderTest` tests |
 | 5 | Invalid `w` gives 400 | 12.5: curl with each invalid value; the master's list length unchanged afterwards | **PASS**: 12 invalid values → 400, master count unchanged; missing `w` → 201 (default `w=1`) |
 | 6 | 50 parallel `w=1` posts: all three nodes eventually list identical sequences | — | **Skipped**: out of scope by decision; see "12.6: skipped" below |
-| 7 | Stop S2: `w=2` works, `w=3` fails with 502 and doesn't hang; what Iteration 3 changes | 12.7 | pending |
-| 8 | `mvn test` green and repeatable; logs tell the full story | 12.2: three clean builds; 12.8: log review | builds: **PASS** (3 of 3 green, 208 tests each); logs: pending |
+| 7 | Stop S2: `w=2` works, `w=3` fails with 502 and doesn't hang; what Iteration 3 changes | 12.7 | **PASS**, with limits: stopped S2 → `w=2` 201 in 28 ms, `w=3` 502 in 3.5 s; paused S2 → `w=3` 502 only at the 60 s request timeout; a restarted S2 acks but never shows anything |
+| 8 | `mvn test` green and repeatable; logs tell the full story | 12.2: three clean builds; 12.8: log review | builds: **PASS** (3 of 3 green, 208 tests each); logs: **PASS** after two small logging fixes (12.8) |
 
 ### 12.2: build and tests
 
@@ -948,3 +949,134 @@ Master count before 13, **after 13**; no message with the text `INVALID` on the 
 The Docker stress check (50 parallel `w=1` POSTs, then identical lists on all three nodes) was **left out of scope by decision**, and item 6 is not claimed as verified in Docker.
 
 What covers the same property, in the harness only: `TotalOrderTest` sends 20 concurrent writes (30 in `secondaryNeverShowsAGapWhileWritesArrive`) through jittered links and checks that every node ends with the master's order and never shows a gap meanwhile; it was green in all three builds of 12.2 and failed completely without the hold-back buffer in 12.3. That is the same logic with fewer messages and no real HTTP, so it is supporting evidence, not a substitute for the Docker run.
+
+### 12.7: secondary2 down
+
+**Setup.** The same stack after 12.5 (ids 1–14 on all three nodes). Three ways for S2 to be "down", one after another, each with posts from Git Bash timed by curl. Raw output in `verification-stop-s2-phase-{a,b,c}.log`, all container logs in `verification-stop-s2-container.log`. The stack was taken down afterwards.
+
+#### Phase A: S2 stopped (`docker compose stop secondary2`)
+
+**Expected:** `w=1` and `w=2` → 201 quickly (S1 alone is enough); `w=3` → 502 within seconds (Milestone 9 saw about 4 s), not a hang.
+
+```
+17:00:40.139 A-w1       w=1 -> 201 in 65ms
+17:00:40.438 A-w2       w=2 -> 201 in 28ms
+17:00:44.152 A-w3       w=3 -> 502 in 3518ms  Replication failed: Message id=17: 2 ack(s) impossible, 1 of 2 secondaries failed
+17:00:44.411 A-w3-again w=3 -> 502 in 31ms
+```
+
+The master's log:
+
+```
+15:00:40.558 id=17 ack 1/2 from secondary1 (+15ms)
+15:00:44.039 WARN id=17 secondary2 failed (+3496ms): … ConnectException <- ConnectException <- UnresolvedAddressException
+15:00:44.040 WARN id=16 secondary2 failed (+3772ms), 3757ms after the write was answered: …
+15:00:44.040 WARN id=15 secondary2 failed (+4056ms), 4055ms after the write was answered: …
+15:00:44.048 WARN POST /messages w=3 -> 502 after 3506ms
+15:00:44.245 WARN id=18 secondary2 failed (+6ms): … UnresolvedAddressException
+15:00:44.246 WARN POST /messages w=3 -> 502 after 7ms
+15:00:44.250 id=18 background ack from secondary1 (+11ms, 4ms after the write was answered)
+```
+
+- **As required:** `w=2` works without S2; `w=3` fails with 502 and does not hang.
+- **One lookup, three failures.** Ids 15, 16 and 17 were sent to S2 at different times but all failed at 44.039: they waited on the same name lookup for `secondary2`, which Docker's DNS refused after about 4 s.
+- **The second failure is fast.** id 18 failed in 6 ms: the JVM caches failed lookups for 10 s (`networkaddress.cache.negative.ttl`). So "how long until a 502" depends on whether someone asked recently, not on our code.
+- **Fail early works.** id 18 was answered 502 before S1 had even acked (`4ms after the write was answered`): once S2 failed, two acks were impossible, so the coordinator did not wait for S1.
+- **502 means "may have happened".** ids 17 and 18 got a 502 but stayed on the master and S1 (both listed 1–18): no rollback (section 6).
+
+#### Phase B: S2 restarted (`docker compose start secondary2`)
+
+**Expected (and the real point):** S2 comes back **empty**, since its log lives in memory. The master doesn't know and simply sends the next ids.
+
+```
+17:01:02.663 secondary2 answers
+17:01:03.152 :8082                                   <- empty; master and S1 hold 1–18
+17:01:03.479 B-w1 w=1 -> 201 in 5ms                    (id 19)
+17:01:13.202 B-w3 w=3 -> 201 in 9556ms                 (id 20)
+17:01:27.415 :8082                                   <- still empty, 14 s after the last delay ended
+```
+
+S2's log:
+
+```
+15:01:01.989 Secondary secondary2 listening on port 8080 (replication delay 5000..10000ms)
+15:01:09.978 secondary2 buffered id=19, waiting for id=1 (pending [19])
+15:01:09.983 secondary2 acked id=19 (BUFFERED)
+15:01:13.078 secondary2 buffered id=20, waiting for id=1 (pending [19, 20])
+15:01:13.080 secondary2 acked id=20 (BUFFERED)
+```
+
+**`w=3` returned 201, yet S2 will never show the message.** The hold-back buffer did its job: S2 refuses to show 19 and 20 without 1–18, so it never lists a gap. But ids 1–18 will never be sent again, so S2 waits forever, and because the ack means "received" (section 8), it still counts toward `w=3`. Total order holds, since `[]` is a valid prefix. Liveness does not: S2 is stuck.
+
+That is the clearest case for Iteration 3 in this run. Neither `w` nor the hold-back buffer can repair a node that missed messages; that takes **catch-up** (S2 asks for, or is sent, what it is missing).
+
+#### Phase C: S2 paused (`docker compose pause secondary2`)
+
+A paused container is frozen, but its network stack still accepts connections: a slow or hung node, not a dead one.
+
+**Expected:** `w=1`/`w=2` → 201; `w=3` → 502, but only when `SecondaryClient`'s 60 s request timeout expires.
+
+```
+17:01:46.210 C-w1 w=1 -> 201 in 21ms
+17:01:46.485 C-w2 w=2 -> 201 in 47ms
+17:02:46.719 C-w3 w=3 -> 502 in 60022ms  Replication failed: Message id=23: 2 ack(s) impossible, 1 of 2 secondaries failed
+17:02:50.447 docker compose unpause secondary2
+```
+
+```
+15:02:46.604 WARN id=23 secondary2 failed (+60005ms): … HttpTimeoutException (request timed out)
+15:02:46.605 WARN POST /messages w=3 -> 502 after 60009ms
+15:02:51.027 secondary2 received id=23, storing in 9207ms        <- after the unpause
+15:03:00.235 secondary2 buffered id=23, waiting for id=1 (pending [19, 20, 21, 22, 23])
+15:03:00.238 secondary2 acked id=23 (BUFFERED)
+```
+
+- **"Doesn't hang" holds only because of the request timeout.** With nothing answering, the 502 came after exactly 60 s. Without `.timeout(REQUEST_TIMEOUT)` in `SecondaryClient` this write would never have returned.
+- **The client was told "failed", and S2 stored it anyway.** The request was already in S2's socket; after the unpause, S2 read it, stored id 23 and acked to a connection the master had given up on. A 502 is "may have happened" in both directions: on the master (phase A) and on the slow secondary.
+
+#### What Iteration 3 would change
+
+| Observed here | Cause | Iteration 3 |
+|---|---|---|
+| A restarted S2 is stuck behind ids it will never get, and acks writes it will never show | Each message is sent once; a missed message is lost for that node | **Retries** until each secondary has acked each message, so the gap gets filled. That depends on the Milestone 6 **deduplication**, because a retry of a message that already arrived must be ignored. A restarted node additionally needs **catch-up** of everything before the first id it gets. |
+| `w=3` took 3.5 s, 6 ms or 60 s to fail, depending on DNS, its cache and whether the node is hung | The only failure detector is a request failing or timing out | **Heartbeats**: the master knows S2 is down before a write needs it, and can answer `w=3` at once (or refuse it) instead of finding out per request. A `connectTimeout` would at least cap the slow lookups. |
+| Writes keep being accepted no matter how many secondaries are down (`w=1` waits for no ack, so it would succeed even with both secondaries gone; not run here) | Each write decides alone, by its own `w` | **Quorum**: without a majority of the nodes reachable, the master stops accepting writes (read-only) instead of building a log that only it holds. |
+
+**Result: item 7 passes as written:** with S2 down, `w=2` works and `w=3` fails with 502 without hanging. It passes only within the request timeout, and phase B shows what the checklist doesn't ask: a node that comes back is not caught up by anything in Iteration 2.
+
+### 12.8: do the logs tell the full story?
+
+**Method.** For each Docker run of 12.4–12.7, reconstruct what happened **from the container logs alone**, without the script output or curl timings, and compare with what the client saw. Anything the client saw that the logs can't explain is a gap.
+
+| Scenario (logs) | Can the logs alone tell it? | The lines that do it |
+|---|---|---|
+| 12.4 acceptance (`acceptance-20261219-165210.log`) | Yes: who got what when, the delay each message drew, three messages held back behind id 1, `w=3` answered on a buffered ack | `received id=N, storing in Dms`, `buffered … waiting for id=1 (pending …)`, `applied id=1..4`, `ack 2/2 from secondary2`, `-> 201 after` |
+| 12.5 latencies | Yes, and more exactly than curl: the server time of each `w` and the ack it waited for | `ack 1/1 from secondary1 (+18ms)` then `-> 201 after 21ms` |
+| 12.5 invalid `w` | Yes, each reason, **but not as a status**: `POST /messages rejected: <reason>`, unlike the `-> 201` and `-> 502` lines. Even the false start shows up: 22 × `rejected: Missing required field: message` | **Gap 1**, fixed below |
+| 12.7 A, S2 stopped | Yes, including the cause chain and the shared lookup (three WARNs at the same millisecond) | `secondary2 failed (+3496ms): … UnresolvedAddressException`, `-> 502 after 3506ms` |
+| 12.7 B, S2 restarted | Yes: a second `listening on port` line (the restart), then every new id `waiting for id=1` with a growing `pending` list, yet `acked (BUFFERED)` | the stuck node is readable, but only by someone who looks: nothing says "stuck" |
+| 12.7 C, S2 paused | Mostly: `HttpTimeoutException (request timed out)` after 60 s on the master; after the unpause, S2 logs `received id=23` … `acked id=23 (BUFFERED)` | **Limit 3**, below |
+
+**Gap 1: a rejected request had no status in its log line.** Every other outcome of `POST /messages` has the shape `-> <status> after <ms>`, so `grep -- '->'` lists every answer, except the 400s. **Fixed** (logging only) in `MasterApplication`:
+
+```
+POST /messages -> 400 after 2ms: Field w must be between 1 and 3, got: 0
+POST /messages w=4 -> 400 after 1ms, rejected by the node: …      (the safety net, if the two checks ever disagree)
+```
+
+**Gap 2: a secondary did not log its own 400.** An invalid `/replicate` body was answered without a line. **Fixed** in `SecondaryApplication`, at WARN, because only the master calls this endpoint: an invalid body there means a bug or a stranger, never a user typo.
+
+```
+WARN secondary1 POST /replicate -> 400: Missing required field: id
+```
+
+**Limit 3: `acked id=23` on S2 although the master never got the ack.** In phase C the master had given up on the request 4 s earlier. S2 wrote its 200 into a connection the master had closed, and that write usually succeeds (the reset comes back only afterwards), so S2 cannot know. The line means "S2 sent its ack", not "the master received it". **Not fixable in the log:** only the master's side tells the truth, and it does (`secondary2 failed … HttpTimeoutException`). To see the whole story, read both nodes, as the roadmap's "When you get stuck" says.
+
+**Seen and left as is:**
+- **No "stuck" warning** for a node that waits on an id that will never come (12.7 B). The lines are there (`waiting for id=1`, `pending` growing); detecting it is Iteration 3's job (catch-up, heartbeats).
+- **Timestamps are UTC** in the containers and local time in the script (2 hours apart); noted in sections 13 and 14 where both appear.
+- `MasterNode` shows as `c.d.replicatedlog.master.MasterNode`, the others as `c.d.r.…`: logback shortens the logger name only as much as needed to fit. Cosmetic.
+
+**After the fix.** `mvn -q clean verify`: green, 208 tests, 0 failures (`verification-mvn-after-log-fix.log`). The new lines appear in the test output: 17 × `POST /messages -> 400 after`, 7 × `POST /replicate -> 400` at WARN, and no `rejected:` any more. The design doc's log reference (section 12) is updated. The Docker runs of 12.4–12.7 were made **before** this fix; it changes only the text of these two lines, so they were not repeated.
+
+**Result: the logs half of item 8 passes**: every run of this milestone can be reconstructed from the logs, given both sides of each call.
