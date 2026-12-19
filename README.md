@@ -3,7 +3,7 @@
 Learning project for a distributed systems course: one master and two secondaries replicating an append-only message log over HTTP.
 
 - **Iteration 1** (done): blocking replication. The master answered a POST only after every secondary had acked.
-- **Iteration 2** (in progress): tunable write concern `w` and total order on every node. See [ROADMAP-ITERATION-2.md](ROADMAP-ITERATION-2.md) and the design decisions in [docs/iteration-2-design.md](docs/iteration-2-design.md).
+- **Iteration 2** (done): tunable write concern `w` and total order on every node. See [ROADMAP-ITERATION-2.md](ROADMAP-ITERATION-2.md) and the design decisions in [docs/iteration-2-design.md](docs/iteration-2-design.md).
 
 ## API
 
