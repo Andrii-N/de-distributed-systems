@@ -754,7 +754,7 @@ The roadmap's closing checklist, run once more against the **final code**, with 
 | 1 | `w=1`, `w=2`, `w=3` latencies match "master only", "fastest secondary", "slowest secondary" | 12.5: 3 timed curl samples of each on the Docker stack | pending |
 | 2 | Msg4 (`w=1`) completes while Msg3 (`w=3`) is still blocked | 12.4: `scripts/acceptance.sh` on a fresh stack | pending |
 | 3 | S2 temporarily shows a strict prefix, never gaps or out of order, then converges | 12.4, same run; 12.6 under load | pending |
-| 4 | The `reorderMessages` test passes, and fails without the ordering logic | 12.3: harness run plus one mutation of `SecondaryNode` | pending |
+| 4 | The `reorderMessages` test passes, and fails without the ordering logic | 12.3: harness run plus one mutation of `SecondaryNode` | **PASS**: green on the real code; the mutation fails 47 tests in 6 classes, including all 3 `ReorderTest` tests |
 | 5 | Invalid `w` gives 400 | 12.5: curl with each invalid value; the master's list length unchanged afterwards | pending |
 | 6 | 50 parallel `w=1` posts: all three nodes eventually list identical sequences | 12.6: `scripts/stress.sh` | pending |
 | 7 | Stop S2: `w=2` works, `w=3` fails with 502 and doesn't hang; what Iteration 3 changes | 12.7 | pending |
@@ -789,3 +789,45 @@ The roadmap's closing checklist, run once more against the **final code**, with 
 `AcceptanceTest` dominates because each run waits through S2's real delay; module times varied by less than 1 s between runs, so nothing is creeping (no growing timeouts, no tests sliding toward their `@Timeout`).
 
 **Result: the build half of item 8 passes.** The "logs tell the full story" half is checked in 12.8.
+
+### 12.3: the reorder tests fail without the ordering logic
+
+**Passes:** 12.2 already ran every `reorderMessages` test green three times (`ReorderTest` 3, `MockedTransportTest` 28, `AcceptanceTest` 16, `TotalOrderTest` 18 per build).
+
+**Mutation.** In `SecondaryNode.store`, everything after the duplicate check was replaced by "append on arrival":
+
+```java
+/* MUTATION 12.3: no hold-back, every new id is visible on arrival; pending only remembers ids for dedup */
+pending.put(id, message);
+messages.append(message);
+return new Receipt(ReceiveOutcome.APPLIED, nextExpected, List.of());
+```
+
+Only the **ordering** is removed. Deduplication still works (a repeated id is still `DUPLICATE`), so a failure can only come from the order, not from a lost or doubled message. That is the Iteration 1 behaviour: show whatever arrived, in arrival order.
+
+**Expected:** every test that delivers out of order and then checks a node's list fails, and nothing else.
+
+**Result** (`mvn clean verify -Dmaven.test.failure.ignore=true`, raw log `verification-mutation-hold-back.log`): **47 of 208 tests failed**, every one with an assertion about order, none with an error or a hang.
+
+| Class | Failed | How it failed (first message) |
+|---|---|---|
+| `ReorderTest` | **3 of 3** | `secondary1 should list m1, m2 but lists [m2, m1] (not true within 5000ms)` |
+| `MockedTransportTest` | 1 of 28 | `fullBatchIsDeliveredInReverseOrder`: the transport still reversed the batch (`[2, 1]` delivered, that assertion passed), but the node listed `[m2, m1]` |
+| `TotalOrderTest` | 18 of 18 | `secondary1 must list messages in the master's order; seed=42, master=[1..20], secondary1=[3, 17, 10, 19, 13, 2, …]`; the gap check: `secondary2 showed [9] at sample 3, expected [1..1]` |
+| `AcceptanceTest` | 16 of 16 | the fixed seed: `S2 should end equal to the master; … S2=[Msg1, Msg4, Msg3, Msg2]; PREFIX INVARIANT BROKEN EARLIER: secondary2 showed [1, 4] at sample 841, expected [1..2]`; every overtaking run: `secondary2 showed [1, 2, 4, 3]` |
+| `ClusterTest` | 1 of 3 | `severalMessagesAreListedInTheSameOrderOnEveryNode`: `secondary1=[2, 1, 3]` |
+| `SecondaryNodeTest` | 8 of 19 | the Milestone 6 unit tests: `expected: <[BUFFERED, BUFFERED]> but was: <[APPLIED, APPLIED]>`, `expected: <[1, 2, 3]> but was: <[2, 3, 1]>` |
+
+`common` and `master` stayed green (39 and 52): neither depends on the secondary's ordering, as expected.
+
+What the failures show:
+
+- **The `reorderMessages` tests are not green by luck.** All three `ReorderTest` tests and the transport test fail on the exact symptom they guard against, `[m2, m1]`. The transport part of `fullBatchIsDeliveredInReverseOrder` (the batch really arrived as `[2, 1]`) kept passing: the transport works, only the node's ordering is missing.
+- **`PrefixInvariant` catches the problem before the end state does.** In every `AcceptanceTest` run the message names both: the wrong final list, and the earlier sample where S2 first showed a gap (`[1, 4]`, `[3]`, `[1, 2, 4]`). A run that happened to converge in order would still fail on the sample.
+- **Random runs are enough without forcing.** All 10 random-seed acceptance runs failed, not only the 5 forced overtaking ones: with 4 messages and jittered links, S2 almost never received them in order.
+- **The time went up, not the hangs.** `AcceptanceTest` took 100.7 s instead of 22.9 s: each run waits its 5 s for convergence before failing. No `@Timeout` fired.
+- The diagnostic `(pending [1, 2, 3, 4])` in these messages is an artefact of the mutation (it never removes from `pending`), not a real state.
+
+**Reverted** with `git checkout` on the file. `git diff --quiet HEAD -- secondary/src` confirmed it matches the commit, and one more `mvn clean verify` was green: 39 / 52 / 25 / 92, `BUILD SUCCESS`, 61 s (`verification-mutation-reverted.log`).
+
+**Result: item 4 passes.** This repeats one row of the Milestone 8 mutation table (section 10, "M6 off") on the final code, with every test class counted, not only `AcceptanceTest`.
