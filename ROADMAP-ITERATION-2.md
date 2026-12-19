@@ -250,14 +250,16 @@ Log at least:
 
 Run this checklist and keep the output for your submission:
 
-- [ ] `w=1`, `w=2`, `w=3` latencies match "master only", "fastest secondary", "slowest secondary".
-- [ ] Msg4 (`w=1`) completes while Msg3 (`w=3`) is still blocked.
-- [ ] S2 temporarily shows a strict prefix of the master's list, never a list with gaps or out of order, then converges.
-- [ ] The `reorderMessages` harness test passes, and fails without the ordering logic.
-- [ ] Invalid `w` (0, n+2, non-integer, missing if you chose to reject) gives 400.
-- [ ] Concurrent POST stress (for example 50 parallel `w=1` posts): all three nodes eventually list identical sequences.
-- [ ] Stop S2 and post with `w=2` (works) and `w=3` (fails with 502, doesn't hang). Explain what Iteration 3 (retries, heartbeats, quorum) would change.
-- [ ] `mvn test` green and repeatable. Logs tell the full story.
+- [x] `w=1`, `w=2`, `w=3` latencies match "master only", "fastest secondary", "slowest secondary". [12.5](docs/iteration-2-design.md#125-latency-per-w-and-invalid-w): `w=1` 8–19 ms, `w=2` 24–32 ms, `w=3` = S2's draw + 14–25 ms.
+- [x] Msg4 (`w=1`) completes while Msg3 (`w=3`) is still blocked. [12.4](docs/iteration-2-design.md#124-the-acceptance-script-on-a-fresh-stack): Msg4 201 in 11 ms while Msg3 waited 7.2 s.
+- [x] S2 temporarily shows a strict prefix of the master's list, never a list with gaps or out of order, then converges. [12.4](docs/iteration-2-design.md#124-the-acceptance-script-on-a-fresh-stack): S2 `[]`, then all four at once, after holding three messages back behind id 1.
+- [x] The `reorderMessages` harness test passes, and fails without the ordering logic. [12.3](docs/iteration-2-design.md#123-the-reorder-tests-fail-without-the-ordering-logic): without the hold-back buffer 47 of 208 tests fail, all 3 `ReorderTest` tests included.
+- [x] Invalid `w` (0, n+2, non-integer, missing if you chose to reject) gives 400. [12.5](docs/iteration-2-design.md#125-latency-per-w-and-invalid-w): 12 invalid values → 400, nothing stored; a missing `w` → 201 by design (default `w=1`).
+- [ ] ~~Concurrent POST stress (for example 50 parallel `w=1` posts): all three nodes eventually list identical sequences.~~ **Skipped**: out of scope by decision; the harness `TotalOrderTest` covers the property with 20–30 concurrent writes ([12.6](docs/iteration-2-design.md#126-skipped)).
+- [x] Stop S2 and post with `w=2` (works) and `w=3` (fails with 502, doesn't hang). Explain what Iteration 3 (retries, heartbeats, quorum) would change. [12.7](docs/iteration-2-design.md#127-secondary2-down): stopped → `w=2` 201, `w=3` 502 in 3.5 s; paused → 502 only at the 60 s request timeout; a restarted S2 never catches up. Iteration 3 table in the same section.
+- [x] `mvn test` green and repeatable. Logs tell the full story. [12.2](docs/iteration-2-design.md#122-build-and-tests): 3 of 3 clean builds green, 208 tests; [12.8](docs/iteration-2-design.md#128-do-the-logs-tell-the-full-story): every run reconstructed from the logs, two 400 log lines fixed.
+
+> **Done** (see design doc section 14, "Final verification"): 7 of 8 items verified on the final code; item 6 (stress) skipped by decision. Beyond the checklist: a `w=3` write is acked on receipt, so it can succeed while S2 still shows nothing (12.4) or will never show it (a restarted S2, 12.7), and "doesn't hang" holds only within `SecondaryClient`'s 60 s request timeout. The self-check questions below are still open.
 
 ---
 

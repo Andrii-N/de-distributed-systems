@@ -124,6 +124,16 @@ At the end the script saves `docker compose logs` to `acceptance-<date>-<time>.l
 
 The timestamps run ahead of the measured request times (Step 1 at `.859`, its PASS line a second later for a 134 ms request). That's Git Bash starting `curl`, `awk` and `date` processes on Windows. The checks use curl's own timing, so they're not affected.
 
+## Verification and known limits
+
+The final checklist of Iteration 2 (latency per `w`, Msg4 during Msg3, prefix and convergence, the reorder tests and their mutation, invalid `w`, a stopped secondary, repeatable builds, logs) is recorded with its evidence in [docs/iteration-2-design.md, section 14](docs/iteration-2-design.md#14-final-verification-milestone-12). The 50-parallel-POST stress check was left out of scope.
+
+Limits it found, all by design in this iteration:
+- **A `502` means "may have happened".** The message stays on the master and on every secondary that got it; nothing is rolled back.
+- **An ack means "received", not "visible".** A `w=3` write can be answered while a secondary still holds the message back behind an earlier one.
+- **A restarted secondary never catches up.** It starts empty, holds back every new message while waiting for id 1, and still acks them. Fixing that (retries, catch-up, heartbeats, quorum) is Iteration 3.
+- **"Doesn't hang" is bounded by timeouts:** a stopped secondary fails a `w=3` write in about 4 s (DNS), a hung one after the 60 s request timeout.
+
 ## Configuration
 
 Configuration is read from environment variables (`System.getenv()`), not `-D` flags.
