@@ -677,3 +677,56 @@ The third run is the meaningful one: the stack passed the preconditions, so the 
 | id=3 | gone | **42.6 s** | `ConnectException <- UnresolvedAddressException`: the name lookup failed, slowly |
 
 **"Doesn't hang" is only as good as the slowest failure.** In Milestone 9 a stopped secondary2 failed in about 4 s; here, after `kill`, the lookup took 42.6 s. Both are the network (Docker's DNS and the host's resolver), not our code, and both ended below `SecondaryClient`'s 60 s request timeout, so the client got its 502. But nothing in the master bounds the lookup itself. A connect timeout on the `HttpClient` (`HttpClient.newBuilder().connectTimeout(...)`) would cap it; together with retries and failure detection (heartbeats), that is Iteration 3 material and worth one line in Milestone 12's "stop S2" check.
+
+### Done in Milestone 11
+
+**The run.** A fresh `docker compose down && docker compose up -d --build`, then `bash scripts/acceptance.sh`: **10 of 10 checks passed, exit code 0.**
+
+**Each line of the spec, and the script line that proves it:**
+
+| Spec | Script output |
+|---|---|
+| Start M + S1 + S2, S2 with a delay | `Waiting for master, secondary1 and secondary2 to answer` → ready after 1.9 s; secondary2 runs with 5–10 s per message |
+| send (Msg1, W=1) – Ok | `PASS Msg1 -> 201 in 180ms (expected 201 under 1000ms)` |
+| send (Msg2, W=2) – Ok | `PASS Msg2 -> 201 in 44ms (expected 201 under 1000ms)` |
+| send (Msg3, W=3) – Wait | `Step 3: send Msg3, w=3, in the background` … `PASS Msg3 -> 201 in 7695ms (expected 201, at least 5000ms)` |
+| send (Msg4, W=1) – Ok, while Msg3 waits | `PASS Msg4 -> 201 in 20ms` and `PASS Msg3 was still waiting when Msg4 was answered` |
+| check messages on S2 – `[Msg1, (Msg2), (Msg3)]` | `PASS secondary2 lists [] (expected a strict prefix of [Msg1 Msg2 Msg3], no Msg4)`; the lists printed right after already show `secondary2: [Msg1]` |
+| M and S1 – all four | `PASS master lists [Msg1 Msg2 Msg3 Msg4]`, `PASS secondary1 lists [Msg1 Msg2 Msg3 Msg4]` |
+| eventually S2 = M | `PASS all three nodes list [Msg1 Msg2 Msg3 Msg4]`, 1.2 s after Msg3 was answered |
+
+**Transcript (abridged):**
+```
+16:22:26.339 Step 3: send Msg3, w=3, in the background (expected: waits for secondary2)
+16:22:26.979 PASS Msg3 appended on the master as id 3
+16:22:27.102 Step 4: send Msg4, w=1, while Msg3 is waiting (expected: OK quickly)
+16:22:28.774 PASS Msg4 -> 201 in 20ms (expected 201 under 1000ms)
+16:22:28.870 PASS Msg3 was still waiting when Msg4 was answered
+16:22:29.622 PASS secondary2 lists [] (expected a strict prefix of [Msg1 Msg2 Msg3], no Msg4)
+             master:     [Msg1 Msg2 Msg3 Msg4]
+             secondary1: [Msg1 Msg2 Msg3 Msg4]
+             secondary2: [Msg1]
+16:22:34.395 Msg3 answered
+16:22:35.315 PASS Msg3 -> 201 in 7695ms (expected 201, at least 5000ms)
+16:22:36.621 PASS all three nodes list [Msg1 Msg2 Msg3 Msg4]
+16:22:38.667 ACCEPTANCE PASSED: 10 checks
+```
+The step 5 snapshot was taken at once (`[]`); the lists printed under it came a moment later, by which time secondary2 had applied Msg1. S2 lagging and then catching up, in one screen.
+
+**The same run from the nodes' side** (the log file the script saved; containers log in UTC, so 14:22 here is 16:22 above):
+```
+14:22:24.666 secondary2 received id=1, storing in 5360ms
+14:22:25.385 secondary2 received id=2, storing in 5183ms
+14:22:26.627 id=3 ack 1/2 from secondary1 (+11ms)
+14:22:26.634 secondary2 received id=3, storing in 7628ms
+14:22:27.263 POST /messages id=4 w=1 -> 201 after 3ms             <- Msg4 answered, Msg3 waiting
+14:22:27.279 secondary2 received id=4, storing in 6649ms
+14:22:30.029 secondary2 applied id=1
+14:22:30.570 secondary2 applied id=2
+14:22:33.930 secondary2 buffered id=4, waiting for id=3 (pending [4])   <- Msg4 overtook Msg3
+14:22:34.264 secondary2 applied id=3..4
+14:22:34.273 POST /messages id=3 w=3 -> 201 after 7659ms
+```
+Msg3 drew 7628 ms on secondary2 and Msg4, sent 0.6 s later, only 6649 ms, so Msg4 arrived first. secondary2 held it back until Msg3 came in and then released both: the spec's "never Msg4 without Msg3", in the real system and by chance alone.
+
+The script also passed earlier the same day on the previous images (10/10: Msg1 134 ms, Msg2 34 ms, Msg4 7 ms, Msg3 7266 ms), and failed as designed in the three negative runs above.

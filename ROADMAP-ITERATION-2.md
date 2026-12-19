@@ -244,6 +244,8 @@ Log at least:
 
 - Done when: a fresh `docker compose up --build` + the script reproduces every line of the spec's acceptance test, with S2 visibly lagging and then converging.
 
+> **Done** (see design doc section 13, "Done in Milestone 11"): fresh `up --build` + `scripts/acceptance.sh` → 10/10 PASS, exit 0; Msg4 answered in 20 ms while Msg3 waited 7.7 s; secondary2 went `[]` → `[Msg1]` → all four, and its log shows Msg4 overtaking Msg3 and being held back. Negative runs exit 2 / 1 as designed.
+
 ## Milestone 12: final verification (1 hour)
 
 Run this checklist and keep the output for your submission:
