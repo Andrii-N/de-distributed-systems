@@ -655,3 +655,25 @@ The spec's acceptance scenario against the real services, as a script that can b
 | Git Bash path rewriting | The script passes no arguments starting with `/`; URLs like `localhost:8080/messages` are safe. If one is ever needed, prefix the command with `MSYS_NO_PATHCONV=1` | MSYS rewrites `/foo` arguments to native programs into `C:/Program Files/Git/foo`, the gotcha from Iteration 1. |
 | Evidence | At the end, `docker compose logs --no-log-prefix` is saved to `acceptance-<date>-<time>.log` in the repo root, git-ignored (`acceptance-*.log`) | Milestone 12 asks to keep the output; the logs show the same timeline from the nodes' side (section 12). |
 | Proving it can fail | Two negative runs: rerun without a fresh stack (the precondition stops it), and run with `secondary2` stopped (Msg3 → 502, so "Msg3 waits" and convergence print `FAIL`, exit `1`) | A script that only ever prints `PASS` proves nothing. |
+
+### Proving the script can fail
+
+Three negative runs (11.4), each must end with a non-zero exit code and say why:
+
+| Run | Output | Exit |
+|---|---|---|
+| Rerun on the stack a passing run just used | `The master's log is not empty: [Msg1 Msg2 Msg3 Msg4]. Ids must start at 1. Start fresh: docker compose down && docker compose up -d --build` | `2` |
+| Fresh stack, `secondary2` stopped before the run | after 30 s: `Nodes are not reachable. Start the stack: …`; readiness requires all three nodes | `2` |
+| Fresh stack, `secondary2` **killed right after readiness** (when `Step 1` is printed) | 8 checks `PASS`, then `FAIL Msg3 -> 502 in 42653ms (expected 201, at least 5000ms)` and `FAIL all three nodes list [Msg1 Msg2 Msg3 Msg4]` (secondary2 `[]`), `ACCEPTANCE FAILED: 2 of 10 checks failed` | `1` |
+
+The third run is the meaningful one: the stack passed the preconditions, so the scenario's own checks had to catch the dead secondary. Note what still passed, correctly: Msg1/Msg2/Msg4 (they don't need secondary2), "Msg3 was still waiting" (it was, for 42 s), and secondary2 `[]` at step 5 (an empty list is a valid prefix). Only the two checks that need secondary2 failed.
+
+**Three ways to fail in one run.** The master's log (saved by the script) shows a different cause for each message to secondary2, readable thanks to the root-cause chain added in section 12:
+
+| Message | secondary2 at send time | Failed after | Cause |
+|---|---|---|---|
+| id=1 | still in its delay when killed | 700 ms | `IOException (HTTP/1.1 header parser received no bytes)`: the connection died mid-request |
+| id=2 | being killed | 13 ms | `ConnectException <- ClosedChannelException` |
+| id=3 | gone | **42.6 s** | `ConnectException <- UnresolvedAddressException`: the name lookup failed, slowly |
+
+**"Doesn't hang" is only as good as the slowest failure.** In Milestone 9 a stopped secondary2 failed in about 4 s; here, after `kill`, the lookup took 42.6 s. Both are the network (Docker's DNS and the host's resolver), not our code, and both ended below `SecondaryClient`'s 60 s request timeout, so the client got its 502. But nothing in the master bounds the lookup itself. A connect timeout on the `HttpClient` (`HttpClient.newBuilder().connectTimeout(...)`) would cap it; together with retries and failure detection (heartbeats), that is Iteration 3 material and worth one line in Milestone 12's "stop S2" check.
