@@ -5,3 +5,5 @@ dependency-reduced-pom.xml
 *.iml
 .vscode/
 .env
+# Acceptance run evidence (scripts/acceptance.sh)
+acceptance-*.log
