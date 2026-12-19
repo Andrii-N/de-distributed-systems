@@ -83,6 +83,47 @@ docker compose logs -f secondary2   # look for "buffered id=..., waiting for id=
 
 In PowerShell 5.1, `curl` is an alias for `Invoke-WebRequest`. Use `curl.exe` for the examples above (and `Measure-Command { ... }` instead of `time`), or `Invoke-RestMethod`.
 
+## Acceptance run
+
+[scripts/acceptance.sh](scripts/acceptance.sh) runs the course's acceptance scenario against the Docker stack and checks the result itself:
+1. Msg1 with `w=1` and Msg2 with `w=2` are answered quickly.
+2. Msg3 with `w=3` waits for secondary2.
+3. Msg4 with `w=1` is answered while Msg3 is still waiting.
+4. secondary2 shows a prefix of the master's log without Msg4.
+5. In the end all three nodes list `Msg1 Msg2 Msg3 Msg4`.
+
+It needs **Git Bash** (on Windows) or any bash with `curl`, and a **fresh** stack, because the message ids must start at 1:
+
+```bash
+docker compose down && docker compose up -d --build
+bash scripts/acceptance.sh
+```
+
+Every expectation prints `PASS` or `FAIL` with the measured value. Each line starts with a timestamp, so the output shows Msg4 finishing while Msg3 is still waiting:
+
+```
+15:46:24.635 Step 3: send Msg3, w=3, in the background (expected: waits for secondary2)
+15:46:25.038 Step 4: send Msg4, w=1, while Msg3 is waiting (expected: OK quickly)
+15:46:26.115 PASS Msg4 -> 201 in 7ms (expected 201 under 1000ms)
+15:46:26.176 PASS Msg3 was still waiting when Msg4 was answered
+...
+15:46:26.680 PASS secondary2 lists [] (expected a strict prefix of [Msg1 Msg2 Msg3], no Msg4)
+...
+15:46:32.641 PASS Msg3 -> 201 in 7266ms (expected 201, at least 5000ms)
+15:46:33.386 PASS all three nodes list [Msg1 Msg2 Msg3 Msg4]
+15:46:34.966 ACCEPTANCE PASSED: 10 checks
+```
+
+| Exit code | Meaning |
+|---|---|
+| `0` | every check passed |
+| `1` | at least one check failed; the `FAIL` lines say which |
+| `2` | precondition not met: a node is not reachable within 30 s, or the master's log is not empty (start fresh with the commands above) |
+
+At the end the script saves `docker compose logs` to `acceptance-<date>-<time>.log` in the repository root (git-ignored), so you can see the same run from the nodes' side, e.g. `secondary2 buffered id=3, waiting for id=2`.
+
+The timestamps run ahead of the measured request times (Step 1 at `.859`, its PASS line a second later for a 134 ms request). That's Git Bash starting `curl`, `awk` and `date` processes on Windows. The checks use curl's own timing, so they're not affected.
+
 ## Configuration
 
 Configuration is read from environment variables (`System.getenv()`), not `-D` flags.
@@ -128,8 +169,11 @@ $env:PORT="8080"; $env:NODE_ID="master"; $env:SECONDARY_URLS="secondary1=http://
 ## Tests
 
 ```bash
-mvn -q verify
+mvn -q verify                     # everything, about a minute (the harness takes most of it)
+mvn -q verify -pl harness -am     # only the harness, plus the modules it depends on
 ```
+
+These run in one JVM without Docker. The Docker run is separate: see [Acceptance run](#acceptance-run).
 
 - `common`: `Message` JSON and id validation; parsing `PORT`, `SECONDARY_URLS`, the write concern `w` and the delay variables.
 - `master`:
