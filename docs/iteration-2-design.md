@@ -752,8 +752,8 @@ The roadmap's closing checklist, run once more against the **final code**, with 
 | # | Item | How | Result |
 |---|---|---|---|
 | 1 | `w=1`, `w=2`, `w=3` latencies match "master only", "fastest secondary", "slowest secondary" | 12.5: 3 timed curl samples of each on the Docker stack | pending |
-| 2 | Msg4 (`w=1`) completes while Msg3 (`w=3`) is still blocked | 12.4: `scripts/acceptance.sh` on a fresh stack | pending |
-| 3 | S2 temporarily shows a strict prefix, never gaps or out of order, then converges | 12.4, same run; 12.6 under load | pending |
+| 2 | Msg4 (`w=1`) completes while Msg3 (`w=3`) is still blocked | 12.4: `scripts/acceptance.sh` on a fresh stack | **PASS**: Msg4 201 in 11 ms while Msg3 waited 7.2 s |
+| 3 | S2 temporarily shows a strict prefix, never gaps or out of order, then converges | 12.4, same run; 12.6 under load | Docker run: **PASS** (S2 `[]` → all four, 3 messages held back behind id 1); under load: pending |
 | 4 | The `reorderMessages` test passes, and fails without the ordering logic | 12.3: harness run plus one mutation of `SecondaryNode` | **PASS**: green on the real code; the mutation fails 47 tests in 6 classes, including all 3 `ReorderTest` tests |
 | 5 | Invalid `w` gives 400 | 12.5: curl with each invalid value; the master's list length unchanged afterwards | pending |
 | 6 | 50 parallel `w=1` posts: all three nodes eventually list identical sequences | 12.6: `scripts/stress.sh` | pending |
@@ -831,3 +831,53 @@ What the failures show:
 **Reverted** with `git checkout` on the file. `git diff --quiet HEAD -- secondary/src` confirmed it matches the commit, and one more `mvn clean verify` was green: 39 / 52 / 25 / 92, `BUILD SUCCESS`, 61 s (`verification-mutation-reverted.log`).
 
 **Result: item 4 passes.** This repeats one row of the Milestone 8 mutation table (section 10, "M6 off") on the final code, with every test class counted, not only `AcceptanceTest`.
+
+### 12.4: the acceptance script on a fresh stack
+
+**Setup.** Commit `7505cb4` (only docs changed since 12.2, so this is the same code), Docker 29.7.2. `docker compose down && docker compose up -d --build` (exit 0, `verification-docker-build.log`), then at once `bash scripts/acceptance.sh`.
+
+**Expected:** the same 10 checks as section 13 pass and the script exits `0`.
+
+**Result: 10 of 10 `PASS`, exit `0`** (`verification-acceptance.log`, container logs in `acceptance-20261219-165210.log`):
+
+```
+16:52:00.272 PASS Msg1 -> 201 in 74ms (expected 201 under 1000ms)
+16:52:00.876 PASS Msg2 -> 201 in 49ms (expected 201 under 1000ms)
+16:52:01.265 PASS Msg3 appended on the master as id 3
+16:52:02.296 PASS Msg4 -> 201 in 11ms (expected 201 under 1000ms)
+16:52:02.348 PASS Msg3 was still waiting when Msg4 was answered
+16:52:02.447 PASS master lists [Msg1 Msg2 Msg3 Msg4] (expected [Msg1 Msg2 Msg3 Msg4])
+16:52:02.826 PASS secondary1 lists [Msg1 Msg2 Msg3 Msg4]
+16:52:02.871 PASS secondary2 lists [] (expected a strict prefix of [Msg1 Msg2 Msg3], no Msg4)
+16:52:08.921 PASS Msg3 -> 201 in 7248ms (expected 201, at least 5000ms)
+16:52:09.622 PASS all three nodes list [Msg1 Msg2 Msg3 Msg4]
+16:52:11.066 ACCEPTANCE PASSED: 10 checks
+```
+
+- **Item 2:** Msg4 was answered in 11 ms, and at that moment Msg3's request was still running (it ended 6.6 s later).
+- **Item 3:** S2 listed `[]`, a valid strict prefix, then all four, the same as the master.
+
+**From the nodes' side** (UTC, so 14:52 is 16:52 above):
+
+```
+14:51:59.731 POST /messages id=1 w=1 -> 201 after 53ms
+14:51:59.982 secondary2 received id=1, storing in 8499ms        <- the longest draw of the four
+14:52:00.402 secondary2 received id=2, storing in 7136ms
+14:52:00.411 POST /messages id=2 w=2 -> 201 after 32ms
+14:52:01.051 secondary2 received id=3, storing in 7210ms
+14:52:01.054 id=3 ack 1/2 from secondary1 (+18ms)
+14:52:01.385 POST /messages id=4 w=1 -> 201 after 1ms
+14:52:01.399 secondary2 received id=4, storing in 5375ms
+14:52:06.773 secondary2 buffered id=4, waiting for id=1 (pending [4])
+14:52:07.537 secondary2 buffered id=2, waiting for id=1 (pending [2, 4])
+14:52:08.259 secondary2 buffered id=3, waiting for id=1 (pending [2, 3, 4])
+14:52:08.265 id=3 ack 2/2 from secondary2 (+7231ms)
+14:52:08.267 POST /messages id=3 w=3 -> 201 after 7235ms
+14:52:08.479 secondary2 applied id=1..4
+```
+
+A harder run than the one in section 13. Msg1 drew the longest delay (8.5 s), so **every** later message arrived before it: S2 held back 4, then 2, then 3, all "waiting for id=1", while its `GET` stayed `[]`. When id 1 was stored, all four became visible at once (`applied id=1..4`). There was never a moment with a gap or a wrong order, only an empty list, then the whole list.
+
+It also shows, for the first time in Docker, **what an ack means** (section 8, ack on receipt). Msg3's `w=3` was answered at 08.267 on S2's ack for id 3, but id 3 was only **buffered** there: S2's `GET` showed nothing until 08.479, 212 ms later. The client got "written to all three nodes" while one of them did not show it yet. That is the decision we made: the ack says "stored, will become visible once its predecessors are", not "visible now". With acks on visibility, Msg3's ack would have waited for id 1, here only 0.2 s longer, but in general as long as the slowest earlier message.
+
+**Result: item 2 passes; item 3 passes in Docker** (12.6 repeats it under load).
